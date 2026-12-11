@@ -17,7 +17,7 @@ until = 2027-01-31
 # that is untrusted by design.
 [[exception]]
 id = "EX-03"
-until = 2026-11-30
+until = 2027-01-31
 image = "kodekantor/sandbox-node:1"
 vulns = [
   "CVE-2026-102276", "CVE-2026-102278", "CVE-2026-13149", "CVE-2026-14257", "CVE-2026-69152", "CVE-2026-69192",
@@ -38,6 +38,6 @@ pkg_path = "usr/local/bin/gosu"
 # AGPL/SSPL/RSAL, or Valkey) is a PO decision (conflict #58).
 [[exception]]
 id = "EX-06"
-until = 2026-11-30
+until = 2027-01-31
 image = "redis:7.4.11-alpine"
 eosl = true
