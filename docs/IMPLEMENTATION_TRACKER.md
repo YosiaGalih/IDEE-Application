@@ -3918,5 +3918,5 @@ All checks passed! · 388 files already formatted · 0 errors · Contracts: 12 k
 **Syarat yang dibawa:**
 - **AG-13 C-d, paling lambat 3.2h1:** L3, amplifikasi cancel berulang saat sandbox-manager mati (penanda idempoten atau rate limit).
 - **3.2d:** SLA cancel hanya berlaku untuk langkah yang menghormati `ctx.cancel` (AG-13 I2). Langkah mentah wajib memeriksa atau menunggu token itu.
-- **3.2f2:** pause/resume/retry (ADR-076), memakai `LeaseFlags.pause_requested`. `ip` di `request_cancel` dijadikan keyword wajib (AG-13 D3).
+- **3.2f2:** pause/resume/retry (ADR-076). `ip` di `request_cancel` dijadikan keyword wajib (AG-13 D3). Koreksi P20: flag pause dibaca dari baris di `_locked` pada batas langkah, bukan dari `LeaseFlags.pause_requested` (lihat § WP-3.2f2).
 - **3.2h1:** `reason` (audit/task UI) dirender sebagai teks dengan isolasi bidi (AG-13 D6). `step_finished "cancelled"` ditangani frontend.

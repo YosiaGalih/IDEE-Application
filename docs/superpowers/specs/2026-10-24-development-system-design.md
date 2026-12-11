@@ -454,7 +454,7 @@ Butir 1–4 memblokir. Butir 5–11 mengubah urutan kerja dan perlu diputuskan d
   - **`task.log`** menjadi superset `{level, code?, message}` (API §5.1).
   - **Kode HTTP:** cancel dan pause 200, resume 202.
 - **Kekurangan dokumen yang ditemukan:**
-  - ADR-076 belum ada di DECISIONS.md (ditulis di 3.2f2).
+  - ADR-076 belum ada di DECISIONS.md. Sudah ditulis di 3.2f2 (Proposed).
   - `test_cancellation.py` di TEST_STRATEGY belum ada (dibuat di 3.2f1).
   - `HEARTBEAT_SECONDS`/`LEASE_SECONDS` tidak terdokumentasi di CONFIGURATION.
   - `sandbox.run_killed` (SECURITY_MODEL §6) belum punya penulis (ditulis di 3.2f1).
@@ -480,6 +480,14 @@ Butir 1–4 memblokir. Butir 5–11 mengubah urutan kerja dan perlu diputuskan d
   - **N85.** Klaim discovery bahwa `Idempotency-Key` HTTP tidak terpasang salah; middleware terpasang (`app/main.py`).
   - **N86.** Kalimat #104 "pause tanpa lease hidup hanya memasang flag" diganti transisi langsung oleh API, simetris dengan R5.
   - **N89 (lama).** RUNBOOK menulis "job hilang → `interrupted` lewat sweep", bertentangan dengan Keputusan #4 (sweep mengirim ulang).
+- **Temuan pembangunan ulang 3.2f2 (11 Des 2026; rinciannya di tracker § WP-3.2f2 dan spec §16.7.6 "Amandemen saat pembangunan ulang 3.2f2"):**
+  - **Fakta proses.** Eksekusi pertama 3.2f2 hilang bersama container lama karena 13 commit belum di-push. PO memilih membangun ulang ke branch PR yang sama. Sejak itu setiap commit langsung di-push.
+  - **ADR-069 (dilaporkan, belum dipilih).** Spec 3.2f2 (P16) menulis "069 tidak dipakai", sedangkan §5 dokumen ini mencadangkan ADR-069 untuk usulan kebijakan git delivery agent. Dokumen 3.2f2 memakai "dicadangkan" dan tidak memakai ulang nomornya. Keputusan akhir ada di PO (D1).
+  - **R-W1 mengubah perilaku cancel 3.2f1.** Cancel langsung oleh API atas task yang flag cancel-nya sudah menyala dengan lease mati kini menulis audit kendali. Sebelumnya audit itu dilewati.
+  - **N79, cakupan diperluas (menunggu PO).** Durasi budget dihitung `now - started_at`, sehingga yang ikut terhitung bukan hanya jeda pause, tetapi juga lama task diam di `failed` atau `interrupted` sebelum resume. Retry sehari kemudian bisa langsung `budget_exceeded`.
+  - **Batas resume vs sandbox (AG-13 m-3, ruling Lead).** Resume dapat mengirim delivery baru selagi run sandbox pemegang lama yang mati atau macet mungkin masih hidup, karena sandbox-manager tidak membatasi satu run per task. Belum terjangkau sampai `implement` memakai sandbox. Dicatat di ADR-076 dengan tenggat 3.2e.
+  - **Penolakan tanpa jejak (AG-13 m-4).** 403/404/409 pada route mutasi tidak diaudit dan tidak di-log dengan identitas (SECURITY_MODEL §10). Ini tingkat project, bukan regresi 3.2f2. Usulan: ADR untuk audit `denied` atau log `access_denied`.
+  - **N89 dilaporkan, tidak diubah.** Kalimat RUNBOOK lama tentang sweep tetap ada sampai PO memutuskan rumusannya.
 
 ### Celah untuk sistem pengembangan (tidak ditentukan dokumen)
 
