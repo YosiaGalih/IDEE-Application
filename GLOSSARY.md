@@ -129,7 +129,7 @@ Riwayat chat satu user di satu project (`conversations`, `messages`); hanya pemb
 Pesan chat dengan `create_task=true` yang membuat task `draft` di transaksi yang sama dengan pesannya, dengan `source="chat"` dan `conversation_id` terisi.
 
 **`interrupted`**:
-Status task yang berhenti di tengah jalan dan dapat dilanjutkan (`POST /resume`, 202): lease habis, worker mati, jeda user, take-over, atau provider belum siap. Satu pengecualian: titik berhenti `validation_unavailable` tidak dapat di-resume (409) sampai S5 dibangun. Berbeda dari `failed` (gagal) dan `cancelled` (dibatalkan user).
+Status task yang berhenti di tengah jalan dan dapat dilanjutkan (`POST /resume`, 202): lease habis, worker mati, jeda user, take-over, atau provider belum siap. Dua pengecualian: `validation_unavailable`, dan `no_remaining_step` bila semua langkah eksekusi sudah selesai (R-G1). Keduanya dijawab 409; yang pertama sampai S5 dibangun. Berbeda dari `failed` (gagal) dan `cancelled` (dibatalkan user).
 
 **`paused`**:
 Bukan status: jeda atas permintaan user (ADR-031, `pause_requested`; terealisasi di WP-3.2f2 lewat `POST /tasks/{id}/pause`, 200) yang berhenti di batas langkah dan tampil sebagai task `interrupted` dengan `status_reason=paused_by_user`; `resume` mengembalikannya ke `queued`. Tanpa lease hidup task langsung `interrupted`; langkah yang sedang berjalan tidak dipotong.

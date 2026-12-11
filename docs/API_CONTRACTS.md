@@ -266,7 +266,7 @@ Catatan: `Diff` juga memiliki `truncated: bool`; `head` bernilai `null` bila dib
   - `interrupted → queued` (resume; semua `status_reason` kecuali `validation_unavailable`, R-G4);
   - `failed → queued` (retry sesudah kegagalan eksekusi);
   - `failed → draft` (retry sesudah kegagalan planning; edge baru ADR-076).
-  - **Rute retry** (N78) dibaca dari dua event `task.status_changed` terbaru task itu (tipe event lain tidak dihitung): event terbaru harus `→ failed`; `from`-nya `draft` → `draft`, status lain → `queued`. Kegagalan dari `waiting_approval` melihat event sebelumnya, yang harus `→ waiting_approval`, dan memakai `from`-nya.
+  - **Rute retry** (N78) dibaca dari dua event `task.status_changed` terbaru task itu (tipe event lain tidak dihitung): event terbaru harus `→ failed`; `from`-nya `draft` → `draft`, status lain → `queued`. Kegagalan dari `waiting_approval` melihat event sebelumnya, yang harus `→ waiting_approval`, dan memakai `from`-nya. Fase yang tidak punya edge `ALLOWED` ke status berikutnya dalam riwayat (`failed`, atau `waiting_approval` pada rute approval) ditolak 409 `retry_route_unknown` (R-RB1).
   - **Urutan:** gerbang engine (503) lebih dulu, lalu 404 dan 403, lalu project aktif, lalu pemeriksaan di bawah kunci baris. Semua pemeriksaan membaca sebelum tulisan pertama, sehingga penolakan tidak menulis baris, event, atau audit.
   - **Efek** (satu savepoint dengan transisi): kolom `error_code` dan `error_message` dihapus; `dispatch.at` dicap dari jam DB (`stamp_dispatch`; `dispatch.count` hanya milik sweep). Retry `→ draft` juga membuang langkah planning dari `completed_steps` dan kunci `plan`, `plan_approved`, `clarification_questions` dari checkpoint (`REPLAN_DROPPED_KEYS`, R-G2, R-W3), sehingga `clarification_questions` di `Task` kosong lagi, dan mengosongkan `planning_attempts`. Resume `→ queued` tidak membuang langkah yang sudah selesai: engine melanjutkan dari sisanya (AC-17).
   - **Galat.**
@@ -280,8 +280,8 @@ Catatan: `Diff` juga memiliki `truncated: bool`; `head` bernilai `null` bila dib
       | `project_archived`, `project_not_active` | project tidak menerima tulis |
       | `validation_unavailable` | task `interrupted` dengan alasan itu (validasi belum ada) tidak dapat di-resume |
       | `cancel_requested` | cancel sudah diminta (jaga-jaga: task ber-flag berakhir `cancelled`) |
-      | `checkpoint_invalid` | `completed_steps` ada tetapi bukan daftar string, atau checkpoint bukan objek; berlaku untuk setiap rute resume dan retry (R-W2) |
-      | `retry_route_unknown` | rute retry tidak dapat ditentukan dari event; log error `retry_route_unknown` memuat `cause` ∈ `last_not_failed`, `approval_entry_missing`, `phase_invalid` |
+      | `checkpoint_invalid` | `completed_steps` ada tetapi bukan daftar string, `dispatch` ada tetapi bukan objek (`null`, string, array, angka), atau checkpoint bukan objek; berlaku untuk setiap rute resume dan retry (R-W2) |
+      | `retry_route_unknown` | rute retry tidak dapat ditentukan dari event; log error `retry_route_unknown` memuat `cause` ∈ `last_not_failed`, `approval_entry_missing`, `phase_invalid`. `phase_invalid` juga mencakup pendahulu yang mustahil (R-RB1): fase yang tidak punya edge `ALLOWED` ke `failed` (rute langsung) atau ke `waiting_approval` (rute approval), misalnya `queued → failed` |
       | `no_remaining_step` | rute `→ queued` dan setiap langkah `PIPELINE["running"]` sudah ada di `completed_steps` (R-G1) |
       | `busy` | kunci baris tertahan; header `Retry-After: 1` |
   - **`meta.dispatch`.** Status sudah di-commit lebih dulu; baru lalu service mengirim `run_task` lewat `Dispatcher` dengan batas `ENQUEUE_TIMEOUT_S` = 10,0 dtk. `"sent"`: kiriman kembali. `"deferred"`: dispatcher tidak ada, kiriman gagal, atau melewati batas; task tetap `queued` (atau `draft`) dan sweep dispatch mengirimnya ulang setelah `DISPATCH_GRACE_S` sejak `dispatch.at`. Keduanya tetap 202. Pembatalan asyncio diteruskan, bukan 202.
@@ -295,6 +295,8 @@ Catatan: `Diff` juga memiliki `truncated: bool`; `head` bernilai `null` bila dib
   | Log | Level | Dari | Field |
   |---|---|---|---|
   | `task_paused` | info | engine, di batas | `task_id`, `step` (langkah yang tidak jadi dimulai, atau `null`) |
+  | `task_paused` | info | `request_pause`, pause langsung tanpa lease hidup | `task_id`, `actor` (`user`), `lease_expired_at` (ISO, dibaca sebelum lease dikosongkan, atau `null`) |
+  | `task_pause_requested` | info | service, sesudah commit pause | `task_id`, `outcome` (`flagged`, `paused`, `noop`) |
   | `task_pause_pending` | info | heartbeat, sekali per langkah | `task_id`, `step` |
   | `task_resumed` | info | service, sesudah commit | `task_id`, `from`, `to` |
   | `task_resume_dispatched` | info | service, sesudah enqueue | `task_id`, `dispatch` |

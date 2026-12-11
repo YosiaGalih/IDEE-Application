@@ -451,6 +451,7 @@ Nomor 069 dicadangkan untuk usulan kebijakan git delivery agent (`docs/superpowe
 - cancel yang mentransisi langsung tetap meninggalkan `lease_owner` mati di baris `cancelled` (F17), berbeda dari pause langsung;
 - approval `pending` yatim (3.2g, N62, N76);
 - ditunda (R-W4): AG-13 I-2 ke 3.2g, I-3 ke kontrak langkah 3.2d, I-5 dan L3 ke 3.2h1, trigger append-only `task_events` ke 3.2g.
+- resume dapat mengirim delivery baru selagi run sandbox milik pemegang lama yang mati atau membeku mungkin masih hidup: resume tidak meng-kill run task itu, dan sandbox-manager tidak memeriksa satu run per task (AG-13 m-3, review akhir 3.2f2). Belum terjangkau sampai `implement` berjalan di sandbox. Tenggat 3.2e: kill run task itu sebelum enqueue pada resume (dengan kontrak kegagalannya sendiri, analog `cancel_unconfirmed`), atau satu run per task di sandbox-manager.
 **Konsekuensi:** ARCHITECTURE §5.1 (edge) dan §5.3, DATA_MODEL `checkpoint`, `pause_requested`, `error_*`, API_CONTRACTS (blok WP-3.2f2), SECURITY_MODEL §10 dan §13, GLOSSARY, AGENT_CATALOG `orchestrator.pause_resume`, RUNBOOK, dan TEST_STRATEGY diselaraskan. Konstanta alasan didefinisikan sekali di `app/workflow/states.py` dan dijaga test AST; `TRANSITION_WRITERS` tetap enam modul dan import-linter tetap 12 kontrak. Konflik dengan dokumen lain dilaporkan di #72 (N78–N89).
 
 ## Pengecualian keamanan (SECURITY_MODEL §11)
