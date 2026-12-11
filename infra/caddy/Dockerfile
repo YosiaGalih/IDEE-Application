@@ -40,7 +40,15 @@ FROM ${BASE_REPO}@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0
 # No setcap: compose runs caddy as root with cap_drop ALL + NET_BIND_SERVICE, so the binary needs no file capability.
 ENV XDG_CONFIG_HOME=/config \
     XDG_DATA_HOME=/data
-RUN mkdir -p /config/caddy /data/caddy /etc/caddy \
+# The alpine 3.24 base still carries busybox 1.37.0-r31 and OpenSSL 3.5.9-r0 (Trivy, 11 Dec 2026); busybox,
+# busybox-binsh and ssl_client move to 1.37.0-r32 and libcrypto3/libssl3 to 3.5.9-r2.
+RUN --mount=type=secret,id=build_ca,required=false \
+    cp /etc/ssl/certs/ca-certificates.crt /tmp/ca-bundle.orig \
+    && if [ -s /run/secrets/build_ca ]; then cat /run/secrets/build_ca >> /etc/ssl/certs/ca-certificates.crt; fi \
+    && apk add --no-cache 'busybox>=1.37.0-r32' 'busybox-binsh>=1.37.0-r32' 'ssl_client>=1.37.0-r32' \
+        'libcrypto3>=3.5.9-r2' 'libssl3>=3.5.9-r2' \
+    && mv /tmp/ca-bundle.orig /etc/ssl/certs/ca-certificates.crt \
+    && mkdir -p /config/caddy /data/caddy /etc/caddy \
     && find / -xdev -perm /6000 -type f -exec chmod a-s {} +
 COPY --from=build /out/caddy /usr/bin/caddy
 WORKDIR /srv
