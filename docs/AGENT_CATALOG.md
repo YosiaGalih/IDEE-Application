@@ -397,7 +397,7 @@ Orchestrator bertanggung jawab memutuskan workflow, memilih specialist, mengatur
 | `orchestrator.invoke_agent` | `AgentRuntime.run` untuk llm/profile; pemanggilan tool deterministik atas nama agent tool-mode lewat `ToolGateway.execute` |
 | `orchestrator.enforce_budget` | `workflow/budget.py::BudgetGuard.check_before_attempt` sebelum setiap percobaan request LLM, dan `BudgetGuard.check_before_tool` sebelum setiap tool |
 | `orchestrator.handle_retry` | retry LLM transient (backoff + jitter), debug loop ≤ `TASK_MAX_DEBUG_ATTEMPTS`, auto-remediation ≤ `TASK_AUTO_REMEDIATION_MAX` |
-| `orchestrator.pause_resume` | Cancel, pause, dan resume milik 3.2f. Sekarang `workflow/recovery.py` hanya menangani task yatim (lease kedaluwarsa → `interrupted`); engine (3.2c1) melanjutkan dari `checkpoint.completed_steps` |
+| `orchestrator.pause_resume` | Terealisasi: cancel (WP-3.2f1), pause dan resume/retry (WP-3.2f2) lewat `workflow/control.py` (`request_pause`, `request_resume`) dan `services/task_control.py`, bukan agent: tidak ada tool yang dapat menjeda atau me-resume. `workflow/recovery.py` menangani task yatim (lease kedaluwarsa → `interrupted` dengan alasan `lease_expired` atau `paused_by_user`, atau `cancelled`); engine melanjutkan dari `checkpoint.completed_steps` (ADR-076) |
 | `orchestrator.collect_evidence` | mengumpulkan `test_runs`, `artifacts`, `findings`, diff untuk User Proxy (`acceptance.list_evidence`) |
 | `orchestrator.request_approval` | membuat approval `apply_changes` / `budget_increase` (payload-hash); **tidak dapat memutuskan** |
 | `orchestrator.finalize_task` | S9 gate + S10 apply; status hanya lewat `workflow/states.py::transition` |

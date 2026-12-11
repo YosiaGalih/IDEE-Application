@@ -129,10 +129,13 @@ Riwayat chat satu user di satu project (`conversations`, `messages`); hanya pemb
 Pesan chat dengan `create_task=true` yang membuat task `draft` di transaksi yang sama dengan pesannya, dengan `source="chat"` dan `conversation_id` terisi.
 
 **`interrupted`**:
-Status task yang berhenti di tengah jalan dan dapat dilanjutkan (`POST /resume`): lease habis, worker mati, jeda user, take-over, provider belum siap, atau titik berhenti `validation_unavailable`; berbeda dari `failed` (gagal) dan `cancelled` (dibatalkan user).
+Status task yang berhenti di tengah jalan dan dapat dilanjutkan (`POST /resume`, 202): lease habis, worker mati, jeda user, take-over, atau provider belum siap. Satu pengecualian: titik berhenti `validation_unavailable` tidak dapat di-resume (409) sampai S5 dibangun. Berbeda dari `failed` (gagal) dan `cancelled` (dibatalkan user).
 
 **`paused`**:
-Bukan status: jeda atas permintaan user (ADR-031, `pause_requested`) yang berhenti di batas langkah dan tampil sebagai task `interrupted` dengan `status_reason=paused_by_user`; `resume` mengembalikannya ke `queued`.
+Bukan status: jeda atas permintaan user (ADR-031, `pause_requested`; terealisasi di WP-3.2f2 lewat `POST /tasks/{id}/pause`, 200) yang berhenti di batas langkah dan tampil sebagai task `interrupted` dengan `status_reason=paused_by_user`; `resume` mengembalikannya ke `queued`. Tanpa lease hidup task langsung `interrupted`; langkah yang sedang berjalan tidak dipotong.
+
+**Retry**:
+Resume atas task `failed` (`POST /tasks/{id}/resume`): `failed → draft` bila task gagal saat planning, selain itu `failed → queued`. Rutenya dibaca dari dua event status terakhir task (N78); bila tidak dapat ditentukan, jawabannya 409 `retry_route_unknown`. Status akhirnya beralasan `resumed_by_user`, kolom error dihapus, dan retry `→ draft` membuang langkah planning serta plan lama dari checkpoint.
 
 **Validasi belum tersedia (`validation_unavailable`)**:
 Titik berhenti jujur setelah S4 selama S5 belum ada: perubahan sudah dikomit di branch `kk/task-…`, task menjadi `interrupted` dengan `status_reason=validation_unavailable`, tidak pernah `validating` atau `completed`, dan `POST /resume` menjawab 409 sampai S5 dibangun.
