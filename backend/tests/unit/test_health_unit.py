@@ -91,3 +91,13 @@ def test_redis_client_has_explicit_timeouts(settings: Settings) -> None:
     kwargs = deps.redis.connection_pool.connection_kwargs
     assert kwargs.get("socket_timeout") == 2.0
     assert kwargs.get("socket_connect_timeout") == 2.0
+
+
+def test_the_dispatcher_is_the_celery_job_queue(settings: Settings) -> None:
+    """Resume hands the task to the same Celery queue as the other jobs (no second client)."""
+    from app.services.health import Dependencies
+    from app.services.job_queue import CeleryJobQueue
+
+    deps = Dependencies.from_settings(settings)
+    assert deps.dispatcher is deps.jobs
+    assert isinstance(deps.dispatcher, CeleryJobQueue)

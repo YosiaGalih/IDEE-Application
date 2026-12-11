@@ -17,6 +17,7 @@ from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncEngine
 from structlog.testing import capture_logs
 
+from app.agents import readiness
 from app.core import db as db_module
 from app.core.audit import AuditWriter
 from app.core.db import make_sessionmaker
@@ -33,7 +34,13 @@ from app.sandbox.client import FakeSandboxClient, SandboxError, SandboxUnavailab
 from app.services import task_control
 from app.services.project_tasks import cancel_open_tasks
 from app.services.projects import Actor as ApiActor
-from app.services.task_control import CANCEL_UNCONFIRMED_MESSAGE, TaskControlEnv, cancel_task
+from app.services.task_control import (
+    CANCEL_UNCONFIRMED_MESSAGE,
+    TaskControlEnv,
+    cancel_task,
+    pause_task,
+    resume_task,
+)
 from app.workflow.control import (
     CancelDecision,
     PauseOutcome,
@@ -42,8 +49,10 @@ from app.workflow.control import (
     request_pause,
     request_resume,
 )
+from app.workflow.dispatch import Dispatcher
 from app.workflow.states import PAUSABLE, RESUMABLE, Actor, TaskStatus, fail_task, transition
 from tests.conftest import reset_data
+from tests.task_control_fakes import RecordingDispatcher
 
 AUDIT = AuditWriter(Redactor())
 ACTOR = Actor("user", "user-1")
@@ -766,8 +775,12 @@ def api_actor(user_id: uuid.UUID, *grants: RoleGrant) -> ApiActor:
     return ApiActor(user_id, "o@example.test", "O", grants)
 
 
-def control_env(engine: AsyncEngine, sandbox: FakeSandboxClient) -> TaskControlEnv:
-    return TaskControlEnv(sessions=make_sessionmaker(engine), audit=AUDIT, sandbox=sandbox)
+def control_env(
+    engine: AsyncEngine, sandbox: FakeSandboxClient, dispatcher: Dispatcher | None = None
+) -> TaskControlEnv:
+    return TaskControlEnv(
+        sessions=make_sessionmaker(engine), audit=AUDIT, sandbox=sandbox, dispatcher=dispatcher
+    )
 
 
 async def events_of(engine: AsyncEngine, task_id: uuid.UUID, type: str) -> list[TaskEvent]:
@@ -1035,3 +1048,283 @@ async def test_every_cancel_audit_carries_the_ip_and_the_correlation_id(
     assert [(row.ip, row.correlation_id) for row in rows] == [
         ("203.0.113.7", f"task:{row.resource_id}") for row in rows
     ]
+
+
+# --- pause_task and resume_task (WP-3.2f2 Task 5): the service, and the enqueue after the commit ------------
+
+PAUSE_IP = "203.0.113.7"
+STEPS = {"completed_steps": PLANNED_STEPS}
+
+
+def set_gate(monkeypatch: pytest.MonkeyPatch, open_: bool) -> None:
+    monkeypatch.setattr(readiness, "RUNTIMES_AVAILABLE", {"agent_runtime": False, "workflow_engine": open_})
+
+
+def ip_actor(user_id: uuid.UUID, *grants: RoleGrant) -> ApiActor:
+    return ApiActor(user_id, "o@example.test", "O", grants, ip=PAUSE_IP)
+
+
+def owner_of(make_task: Any) -> ApiActor:
+    return ip_actor(make_task.owner_id, RoleGrant("owner", "global"))
+
+
+async def test_pause_task_answers_the_fresh_view(
+    engine: AsyncEngine, make_task: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    set_gate(monkeypatch, True)
+    task_id = await make_task("running", "60 seconds")
+    set_gate(monkeypatch, False)
+    view = await pause_task(
+        control_env(engine, FakeSandboxClient()), owner_of(make_task), task_id, iteration_max=3
+    )
+    assert view.pause_requested is True and view.task.status == "running"
+    assert (await row(engine, task_id))[0] == "running"
+
+
+async def test_pause_task_is_not_gated_and_ignores_the_project_status(
+    engine: AsyncEngine, make_task: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    set_gate(monkeypatch, True)
+    task_id = await make_task("running", "60 seconds")
+    set_gate(monkeypatch, False)
+    async with make_sessionmaker(engine)() as session:
+        await session.execute(
+            text("UPDATE projects SET status = 'archived' WHERE id = :p"), {"p": make_task.project_id}
+        )
+        await session.commit()
+    view = await pause_task(
+        control_env(engine, FakeSandboxClient()), owner_of(make_task), task_id, iteration_max=3
+    )
+    assert view.pause_requested is True
+
+
+async def test_pause_task_out_of_scope_is_not_found(engine: AsyncEngine, make_task: Any) -> None:
+    task_id = await make_task("running", "60 seconds")
+    env = control_env(engine, FakeSandboxClient())
+    for who, target in [(ip_actor(uuid.uuid4()), task_id), (owner_of(make_task), uuid.uuid4())]:
+        with pytest.raises(AppError) as caught:
+            await pause_task(env, who, target, iteration_max=3)
+        assert caught.value.http_status == 404
+    assert (await snapshot(engine, task_id))["pause_requested"] is False
+
+
+async def test_pause_task_reader_is_forbidden(engine: AsyncEngine, make_task: Any) -> None:
+    task_id = await make_task("running", "60 seconds")
+    reader = ip_actor(uuid.uuid4(), RoleGrant("readonly", f"project:{make_task.project_id}"))
+    with pytest.raises(AppError) as caught:
+        await pause_task(control_env(engine, FakeSandboxClient()), reader, task_id, iteration_max=3)
+    assert caught.value.http_status == 403
+    assert (await snapshot(engine, task_id))["pause_requested"] is False
+
+
+async def test_resume_task_is_gated_before_anything(
+    engine: AsyncEngine, make_task: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    set_gate(monkeypatch, True)
+    task_id = await make_task("interrupted", checkpoint=STEPS)
+    set_gate(monkeypatch, False)
+    dispatcher = RecordingDispatcher()
+    env = control_env(engine, FakeSandboxClient(), dispatcher)
+    before = await snapshot(engine, task_id)
+    for target in (task_id, uuid.uuid4()):
+        with pytest.raises(AppError) as caught:
+            await resume_task(env, owner_of(make_task), target, iteration_max=3)
+        assert caught.value.http_status == 503
+        assert caught.value.details == [{"reason": "workflow_engine_unavailable"}]
+    assert await snapshot(engine, task_id) == before
+    assert await audits(engine, task_id, "task.resume_requested") == []
+    assert dispatcher.sent == []
+
+
+@pytest.mark.parametrize(
+    ("project_status", "reason"),
+    [("archived", "project_archived"), ("deleting_pending_approval", "project_not_active")],
+)
+async def test_resume_task_requires_an_active_project(
+    engine: AsyncEngine, make_task: Any, monkeypatch: pytest.MonkeyPatch, project_status: str, reason: str
+) -> None:
+    set_gate(monkeypatch, True)
+    task_id = await make_task("interrupted", checkpoint=STEPS)
+    async with make_sessionmaker(engine)() as session:
+        await session.execute(
+            text("UPDATE projects SET status = :s WHERE id = :p"),
+            {"s": project_status, "p": make_task.project_id},
+        )
+        await session.commit()
+    dispatcher = RecordingDispatcher()
+    before = await snapshot(engine, task_id)
+    with pytest.raises(AppError) as caught:
+        await resume_task(
+            control_env(engine, FakeSandboxClient(), dispatcher),
+            owner_of(make_task),
+            task_id,
+            iteration_max=3,
+        )
+    assert caught.value.http_status == 409 and caught.value.details == [{"reason": reason}]
+    assert await snapshot(engine, task_id) == before
+    assert await audits(engine, task_id, "task.resume_requested") == []
+    assert dispatcher.sent == []
+
+
+class _ObservingDispatcher(RecordingDispatcher):
+    """Reads the task's status from a new session at the moment of the enqueue."""
+
+    def __init__(self, engine: AsyncEngine) -> None:
+        super().__init__()
+        self._engine = engine
+        self.seen: list[str] = []
+
+    async def enqueue_task(self, task_id: uuid.UUID) -> None:
+        self.seen.append((await row(self._engine, task_id))[0])
+        await super().enqueue_task(task_id)
+
+
+async def test_resume_task_sends_after_the_commit(
+    engine: AsyncEngine, make_task: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    set_gate(monkeypatch, True)
+    task_id = await make_task("interrupted", checkpoint=STEPS)
+    dispatcher = _ObservingDispatcher(engine)
+    result = await resume_task(
+        control_env(engine, FakeSandboxClient(), dispatcher), owner_of(make_task), task_id, iteration_max=3
+    )
+    assert dispatcher.seen == ["queued"]
+    assert result.dispatch == "sent" and dispatcher.sent == [task_id]
+    assert result.view.task.status == "queued"
+    assert result.view.task.checkpoint["completed_steps"] == PLANNED_STEPS
+
+
+async def test_resume_task_without_a_dispatcher_is_deferred(
+    engine: AsyncEngine, make_task: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    set_gate(monkeypatch, True)
+    task_id = await make_task("interrupted", checkpoint=STEPS)
+    with capture_logs() as logs:
+        result = await resume_task(
+            control_env(engine, FakeSandboxClient()), owner_of(make_task), task_id, iteration_max=3
+        )
+    assert result.dispatch == "deferred" and result.view.task.status == "queued"
+    skipped = [log for log in logs if log["event"] == "resume_enqueue_skipped"]
+    assert len(skipped) == 1 and skipped[0]["task_id"] == str(task_id)
+    assert skipped[0]["log_level"] == "warning"
+
+
+async def test_a_failed_enqueue_is_deferred_without_leaking(
+    engine: AsyncEngine, make_task: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    set_gate(monkeypatch, True)
+    task_id = await make_task("interrupted", checkpoint=STEPS)
+    dispatcher = RecordingDispatcher(raises=RuntimeError(SENTINEL))
+    with capture_logs() as logs:
+        result = await resume_task(
+            control_env(engine, FakeSandboxClient(), dispatcher),
+            owner_of(make_task),
+            task_id,
+            iteration_max=3,
+        )
+    assert result.dispatch == "deferred" and (await row(engine, task_id))[0] == "queued"
+    failed = [log for log in logs if log["event"] == "resume_enqueue_failed"]
+    assert len(failed) == 1 and failed[0]["error_type"] == "RuntimeError"
+    assert failed[0]["task_id"] == str(task_id) and failed[0]["log_level"] == "error"
+    assert "exc_info" not in failed[0]
+    assert SENTINEL not in repr(logs)
+
+
+async def test_a_hanging_enqueue_times_out(
+    engine: AsyncEngine, make_task: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    set_gate(monkeypatch, True)
+    monkeypatch.setattr(task_control, "ENQUEUE_TIMEOUT_S", 0.2)
+    task_id = await make_task("interrupted", checkpoint=STEPS)
+    dispatcher = RecordingDispatcher(delay_s=5)
+    started = time.monotonic()
+    with capture_logs() as logs:
+        result = await resume_task(
+            control_env(engine, FakeSandboxClient(), dispatcher),
+            owner_of(make_task),
+            task_id,
+            iteration_max=3,
+        )
+    assert time.monotonic() - started < 1.5
+    assert result.dispatch == "deferred" and (await row(engine, task_id))[0] == "queued"
+    events = [log["event"] for log in logs]
+    assert events.count("resume_enqueue_failed") == 1
+    assert "resume_enqueue_cancelled" not in events  # F1: a timeout is a failure, never a cancellation
+    failed = next(log for log in logs if log["event"] == "resume_enqueue_failed")
+    assert failed["error_type"] == "TimeoutError"
+
+
+async def test_a_cancelled_enqueue_propagates(
+    engine: AsyncEngine, make_task: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    set_gate(monkeypatch, True)
+    task_id = await make_task("interrupted", checkpoint=STEPS)
+    dispatcher = RecordingDispatcher(raises=asyncio.CancelledError())
+    with capture_logs() as logs, pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(
+            resume_task(
+                control_env(engine, FakeSandboxClient(), dispatcher),
+                owner_of(make_task),
+                task_id,
+                iteration_max=3,
+            ),
+            timeout=5,
+        )
+    cancelled = [log for log in logs if log["event"] == "resume_enqueue_cancelled"]
+    assert len(cancelled) == 1 and cancelled[0]["task_id"] == str(task_id)
+    assert cancelled[0]["log_level"] == "warning"
+    assert "resume_enqueue_failed" not in [log["event"] for log in logs]
+    assert (await row(engine, task_id))[0] == "queued"
+
+
+async def test_resume_logs_in_order(
+    engine: AsyncEngine, make_task: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """L4: ``task_resumed`` is logged before the enqueue, ``task_resume_dispatched`` after it."""
+    set_gate(monkeypatch, True)
+    task_id = await make_task("interrupted", checkpoint=STEPS)
+
+    class Counting(RecordingDispatcher):
+        at_call: int | None = None
+
+        async def enqueue_task(self, task_id: uuid.UUID) -> None:
+            self.at_call = len(logs)
+            await super().enqueue_task(task_id)
+
+    dispatcher = Counting()
+    with capture_logs() as logs:
+        await resume_task(
+            control_env(engine, FakeSandboxClient(), dispatcher),
+            owner_of(make_task),
+            task_id,
+            iteration_max=3,
+        )
+    names = [log["event"] for log in logs]
+    assert dispatcher.at_call is not None
+    assert "task_resumed" in names[: dispatcher.at_call]
+    assert "task_resume_dispatched" not in names[: dispatcher.at_call]
+    resumed = next(log for log in logs if log["event"] == "task_resumed")
+    assert resumed["task_id"] == str(task_id) and resumed["from"] == "interrupted"
+    assert resumed["to"] == "queued"
+    done = next(log for log in logs if log["event"] == "task_resume_dispatched")
+    assert done["task_id"] == str(task_id) and done["dispatch"] == "sent"
+    assert names.index("task_resume_dispatched") > dispatcher.at_call - 1
+
+
+async def test_every_pause_and_resume_audit_carries_the_ip_and_the_correlation_id(
+    engine: AsyncEngine, make_task: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """LOW-1: through the services, with a real actor ip."""
+    set_gate(monkeypatch, True)
+    running = await make_task("running", "60 seconds")
+    interrupted = await make_task("interrupted", checkpoint=STEPS)
+    env = control_env(engine, FakeSandboxClient(), RecordingDispatcher())
+    await pause_task(env, owner_of(make_task), running, iteration_max=3)
+    await resume_task(env, owner_of(make_task), interrupted, iteration_max=3)
+    rows = [
+        *await audits(engine, running, "task.pause_requested"),
+        *await audits(engine, interrupted, "task.resume_requested"),
+    ]
+    assert sorted(r.action for r in rows) == ["task.pause_requested", "task.resume_requested"]
+    for r in rows:
+        assert (r.ip, r.correlation_id, r.result) == (PAUSE_IP, f"task:{r.resource_id}", "success")
