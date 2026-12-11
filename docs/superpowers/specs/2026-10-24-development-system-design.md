@@ -465,6 +465,21 @@ Butir 1–4 memblokir. Butir 5–11 mengubah urutan kerja dan perlu diputuskan d
   - **Spec R-F1 vs implementasi.** `TaskControlEnv` tidak punya bus event, sama seperti semua penulis transisi lain di sisi API. SSE melihat event lewat replay atau ping, dengan jeda paling lama 15 dtk (R7). Dicatat sebagai deviasi di addendum spec §16.7.4.
   - **Usul AG-13 L2 (503) vs preseden repo.** Kunci baris tertahan menjawab 409 `CONFLICT` `busy` dengan `Retry-After: 1`, mengikuti `WorkspaceBusy` (R11). AG-13 menerima ini di delta.
   - **Kontrak respons aditif.** `meta.kill` (`not_needed|confirmed|unconfirmed`) ditambahkan di amplop respons cancel (R9) dan didokumentasikan di API_CONTRACTS.
+- **Konflik rancangan 3.2f2 (N78–N89; spec §16.7.5 O dan §16.7.6; Keputusan Lead #115–#135, R-G1..R-G5):**
+  - **N78 🔒.** Aturan retry #106 ("`from=draft` → `draft`, selain itu `queued`") salah untuk `waiting_approval → failed`. Task yang diparkir saat planning lalu ditolak akan masuk `queued` dan melewati planning serta gerbang plan. Ruling: mundur satu event, dan tanpa event yang cocok → 409 `retry_route_unknown`.
+  - **N79 (menunggu PO).** Budget durasi dihitung dari `started_at`, sehingga waktu jeda ikut terhitung. Jeda panjang membuat resume gagal `budget_exceeded`. Diterima sementara; mengubahnya kelak butuh akumulator waktu aktif (migrasi).
+  - **N80.** Pipeline `running` hanya punya satu langkah (`implement`), sehingga pause baru mendarat sesudah langkah itu. Diterima, dengan syarat 3.2e memecah langkah. Resume tanpa langkah tersisa ditolak 409 `no_remaining_step` (R-G1).
+  - **N81.** Indeks ADR di DECISIONS berhenti di 068; baris 070–076 ditambahkan di 3.2f2.
+  - **N82–N84, N87, N88.** Kalimat spec yang tidak sesuai kode:
+    - R-F7: `project_id` tidak diperiksa ulang di bawah kunci.
+    - #6: `JobQueue.enqueue_task`; seam-nya sebenarnya `Dispatcher`.
+    - R-F1: field `TaskControlEnv`.
+    - §16.7.3 D: signature `ip`.
+    - "memakai `LeaseFlags.pause_requested`".
+    - Semuanya diperbaiki di 3.2f2.
+  - **N85.** Klaim discovery bahwa `Idempotency-Key` HTTP tidak terpasang salah; middleware terpasang (`app/main.py`).
+  - **N86.** Kalimat #104 "pause tanpa lease hidup hanya memasang flag" diganti transisi langsung oleh API, simetris dengan R5.
+  - **N89 (lama).** RUNBOOK menulis "job hilang → `interrupted` lewat sweep", bertentangan dengan Keputusan #4 (sweep mengirim ulang).
 
 ### Celah untuk sistem pengembangan (tidak ditentukan dokumen)
 
