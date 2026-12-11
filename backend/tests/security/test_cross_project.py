@@ -90,6 +90,9 @@ async def clean_state(engine: AsyncEngine) -> AsyncIterator[None]:
 @pytest.fixture
 async def app(tmp_path: Path) -> AsyncIterator[FastAPI]:
     app = create_app(load_settings(make_test_env(COOKIE_SECURE="false", WORKSPACE_ROOT=str(tmp_path))))
+    from tests.task_control_fakes import RecordingDispatcher
+
+    app.state.dependencies.dispatcher = RecordingDispatcher()  # F4/F9: never the real queue
     yield app
     await app.state.dependencies.aclose()
 
@@ -328,12 +331,27 @@ ID_ENDPOINTS: list[tuple[str, str, dict[str, object] | None]] = [
     ("GET", "/api/v1/conversations/{conversation_id}/messages", None),
     ("POST", "/api/v1/conversations/{conversation_id}/messages", {"content": "x", "create_task": False}),
     ("POST", "/api/v1/tasks/{task_id}/cancel", None),  # on the finished task a member's cancel is a no-op
+    ("POST", "/api/v1/tasks/{task_id}/pause", None),  # on the cancelled task: 409 INVALID_TRANSITION
+    ("POST", "/api/v1/tasks/{task_id}/resume", None),  # likewise (the engine gate is open in ``addressed``)
 ]
 ID_WRITES = {
     ("POST", "/api/v1/conversations/{conversation_id}/messages"),
     ("POST", "/api/v1/tasks/{task_id}/cancel"),
+    ("POST", "/api/v1/tasks/{task_id}/pause"),
+    ("POST", "/api/v1/tasks/{task_id}/resume"),
 }
 CANCEL_ROUTE = "/api/v1/tasks/{task_id}/cancel"
+PAUSE_ROUTE = "/api/v1/tasks/{task_id}/pause"
+RESUME_ROUTE = "/api/v1/tasks/{task_id}/resume"
+CONTROL_ROUTES = (CANCEL_ROUTE, PAUSE_ROUTE, RESUME_ROUTE)
+
+
+def it_answers(response: httpx.Response, path: str) -> bool:
+    """The owner's call is understood: 200/201, or for pause and resume (the addressed task is ``cancelled``)
+    a 409 ``INVALID_TRANSITION``."""
+    if path in (PAUSE_ROUTE, RESUME_ROUTE):
+        return response.status_code == 409 and response.json()["error"]["code"] == "INVALID_TRANSITION"
+    return response.status_code in (200, 201)
 
 
 def id_routes(app: FastAPI) -> set[tuple[str, str]]:
@@ -393,7 +411,7 @@ async def test_id_routes_deny_other_users(
 ) -> None:
     owner, client = world["owner"], world[who]
     assert isinstance(owner, httpx.AsyncClient) and isinstance(client, httpx.AsyncClient)
-    assert (await call(owner, method, fill(path, addressed), body)).status_code in (200, 201)  # it answers
+    assert it_answers(await call(owner, method, fill(path, addressed), body), path)  # it answers
     response = await call(client, method, fill(path, addressed), body)
     assert response.status_code == 404, response.text
     assert response.json()["error"]["code"] == "NOT_FOUND"
@@ -444,7 +462,7 @@ async def test_id_routes_deny_an_ex_member(
         own = await call(dev, "POST", f"/api/v1/projects/{project['id']}/conversations", {})
         assert own.status_code == 201, own.text
         ids = {**addressed, "conversation_id": own.json()["data"]["id"]}
-        assert (await call(dev, method, fill(path, ids), body)).status_code in (200, 201)  # while a member
+        assert it_answers(await call(dev, method, fill(path, ids), body), path)  # while a member
         async with engine.begin() as conn:
             await conn.execute(text("DELETE FROM user_roles WHERE user_id = :id"), {"id": dev_id})
         response = await call(dev, method, fill(path, ids), body)
@@ -467,12 +485,10 @@ async def test_an_id_route_write_without_the_csrf_token_is_refused(
     project, owner = world["project"], world["owner"]
     assert isinstance(project, dict) and isinstance(owner, httpx.AsyncClient)
     ids = dict(addressed)
-    if path == CANCEL_ROUTE:
-        # The addressed task is finished, where a cancel changes nothing: an open draft, which a cancel
-        # that got through would flag, audit and move to ``cancelled`` (no lease holds it).
-        fresh = await call(owner, "POST", f"/api/v1/projects/{project['id']}/tasks", {"prompt": "x"})
-        assert fresh.status_code == 202, fresh.text
-        ids["task_id"] = fresh.json()["data"]["id"]
+    if path in CONTROL_ROUTES:
+        # The addressed task is finished, where a control call changes nothing: a fresh task in a state
+        # where the call would take effect had it got through.
+        ids["task_id"] = await fresh_task(owner, engine, project["id"], path)
     before = await task_effects(engine, ids["task_id"])
     sent = {"Idempotency-Key": str(uuid.uuid4())}
     response = await owner.request(method, fill(path, ids), json=body, headers=sent)
@@ -482,26 +498,79 @@ async def test_an_id_route_write_without_the_csrf_token_is_refused(
         assert (await conn.execute(text("SELECT count(*) FROM messages"))).scalar_one() == 0
     after = await task_effects(engine, ids["task_id"])
     assert after == before
-    assert after[2] == 0  # no task.cancel_requested audit row for the task
+    assert after[3] == 0  # no control audit row for the task
     if path == CANCEL_ROUTE:
-        assert after[:2] == ("draft", False)
+        assert after[:3] == ("draft", False, False)
+    if path == PAUSE_ROUTE:
+        assert after[:3] == ("running", False, False)
+    if path == RESUME_ROUTE:
+        assert after[:3] == ("interrupted", False, False)
 
 
-async def task_effects(engine: AsyncEngine, task_id: str) -> tuple[str, bool, int]:
-    """What a cancel changes: the task's status, its flag and its ``task.cancel_requested`` audit rows."""
+async def fresh_task(owner: httpx.AsyncClient, engine: AsyncEngine, project_id: object, path: str) -> str:
+    """A task of the owner's project where the call of ``path`` would take effect: an open draft for a
+    cancel, a running task with a live lease for a pause, an interrupted one with a dead lease for a
+    resume."""
+    from tests.integration.test_task_cancel_api import place
+
+    created = await call(owner, "POST", f"/api/v1/projects/{project_id}/tasks", {"prompt": "x"})
+    assert created.status_code == 202, created.text
+    task_id = str(created.json()["data"]["id"])
+    if path == PAUSE_ROUTE:
+        await place(engine, task_id, "running", lease=True)
+    if path == RESUME_ROUTE:
+        await place(engine, task_id, "interrupted", expired=True, status_reason="lease_expired")
+    return task_id
+
+
+@pytest.mark.parametrize("path", CONTROL_ROUTES)
+@pytest.mark.parametrize("who", ["stranger", "admin"])
+async def test_a_stranger_changes_nothing_through_a_control_route(
+    world: dict[str, object], addressed: dict[str, str], engine: AsyncEngine, path: str, who: str
+) -> None:
+    project, owner, client = world["project"], world["owner"], world[who]
+    assert isinstance(project, dict) and isinstance(owner, httpx.AsyncClient)
+    assert isinstance(client, httpx.AsyncClient)
+    task_id = await fresh_task(owner, engine, project["id"], path)
+    before = await task_effects(engine, task_id)
+    response = await call(client, "POST", path.format(task_id=task_id), None)
+    assert response.status_code == 404, response.text
+    assert response.json()["error"]["code"] == "NOT_FOUND"
+    assert await task_effects(engine, task_id) == before
+
+
+@pytest.mark.parametrize(("method", "path", "body"), ID_ENDPOINTS)
+async def test_signed_out_is_401_on_every_id_route(
+    app: FastAPI, method: str, path: str, body: dict[str, object] | None
+) -> None:
+    transport = httpx.ASGITransport(app=app)
+    # A matching double-submit pair without a session: past the CSRF middleware, to the auth door.
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://testserver", cookies={"kk_csrf": "t" * 43}
+    ) as anonymous:
+        sent = {"X-CSRF-Token": "t" * 43, "Idempotency-Key": str(uuid.uuid4())}
+        response = await anonymous.request(method, fill(path, random_ids()), json=body, headers=sent)
+    assert response.status_code == 401, response.text
+    assert response.json()["error"]["code"] == "UNAUTHENTICATED"
+
+
+async def task_effects(engine: AsyncEngine, task_id: str) -> tuple[str, bool, bool, int]:
+    """What a control call changes: the task's status, its two flags and its control audit rows
+    (``task.cancel_requested``, ``task.pause_requested``, ``task.resume_requested``)."""
     async with engine.connect() as conn:
-        status, flagged = (
+        status, cancel_flag, pause_flag = (
             await conn.execute(
-                text("SELECT status, cancel_requested FROM tasks WHERE id = :id"), {"id": uuid.UUID(task_id)}
+                text("SELECT status, cancel_requested, pause_requested FROM tasks WHERE id = :id"),
+                {"id": uuid.UUID(task_id)},
             )
         ).one()
         audits = (
             await conn.execute(
                 text(
-                    "SELECT count(*) FROM audit_events "
-                    "WHERE action = 'task.cancel_requested' AND resource_id = :id"
+                    "SELECT count(*) FROM audit_events WHERE resource_id = :id AND action IN "
+                    "('task.cancel_requested', 'task.pause_requested', 'task.resume_requested')"
                 ),
                 {"id": task_id},
             )
         ).scalar_one()
-    return str(status), bool(flagged), int(audits)
+    return str(status), bool(cancel_flag), bool(pause_flag), int(audits)

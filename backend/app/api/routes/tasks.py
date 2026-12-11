@@ -112,6 +112,7 @@ class TaskOut(BaseModel):
     latest_acceptance: None
     last_event_seq: int
     cancel_requested: bool
+    pause_requested: bool
     context_refs: list[dict[str, Any]]
 
     @classmethod
@@ -149,6 +150,7 @@ class TaskOut(BaseModel):
             latest_acceptance=None,
             last_event_seq=view.last_event_seq,
             cancel_requested=view.cancel_requested,
+            pause_requested=view.pause_requested,
             context_refs=view.context_refs,
         )
 
@@ -395,7 +397,9 @@ class CancelIn(BaseModel):
 
 def task_control_env(request: Request, audit: AuditDep) -> TaskControlEnv:
     deps = dependencies(request)
-    return TaskControlEnv(sessions=deps.sessions, audit=audit, sandbox=deps.sandbox)
+    return TaskControlEnv(
+        sessions=deps.sessions, audit=audit, sandbox=deps.sandbox, dispatcher=deps.dispatcher
+    )
 
 
 @router.post("/tasks/{task_id}/cancel")
@@ -416,3 +420,37 @@ async def cancel_task(
         iteration_max=request.app.state.settings.task_max_iterations,
     )
     return _respond(request, TaskOut.of(result.view).model_dump(mode="json"), meta={"kill": result.kill})
+
+
+@router.post("/tasks/{task_id}/pause")
+async def pause_task(
+    request: Request,
+    task_id: uuid.UUID,
+    actor: CurrentActor,
+    env: Annotated[TaskControlEnv, Depends(task_control_env)],
+) -> JSONResponse:
+    """Not gated by ``ensure_engine_available``: a pause works whatever the engine flag. A body is ignored."""
+    view = await task_control.pause_task(
+        env, actor, task_id, iteration_max=request.app.state.settings.task_max_iterations
+    )
+    return _respond(request, TaskOut.of(view).model_dump(mode="json"))
+
+
+@router.post("/tasks/{task_id}/resume")
+async def resume_task(
+    request: Request,
+    task_id: uuid.UUID,
+    actor: CurrentActor,
+    env: Annotated[TaskControlEnv, Depends(task_control_env)],
+) -> JSONResponse:
+    """Gated by the engine flag inside the service. ``meta.dispatch`` is ``sent`` or ``deferred``."""
+    result = await task_control.resume_task(
+        env, actor, task_id, iteration_max=request.app.state.settings.task_max_iterations
+    )
+    return _respond(
+        request,
+        TaskOut.of(result.view).model_dump(mode="json"),
+        status_code=202,
+        status="accepted",
+        meta={"dispatch": result.dispatch},
+    )

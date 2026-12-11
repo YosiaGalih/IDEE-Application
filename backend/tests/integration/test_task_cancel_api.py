@@ -6,6 +6,7 @@ audit writer stay the real ones."""
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 import uuid
 from collections.abc import Iterator
@@ -41,6 +42,7 @@ from tests.integration.test_projects import (  # noqa: F401 - fixtures shared wi
     workspace_root,
 )
 from tests.integration.test_tasks_api import PASSWORD, make_tasks, open_gate, project, sql  # noqa: F401
+from tests.task_control_fakes import RecordingDispatcher
 
 CANCEL = "/api/v1/tasks/{}/cancel"
 
@@ -50,7 +52,9 @@ def sandbox(app: FastAPI) -> Iterator[FakeSandboxClient]:  # noqa: F811
     fake = FakeSandboxClient(kill_returns=2)
 
     def env(audit: AuditDep) -> TaskControlEnv:
-        return TaskControlEnv(sessions=dependencies_sessions(app), audit=audit, sandbox=fake)
+        return TaskControlEnv(
+            sessions=dependencies_sessions(app), audit=audit, sandbox=fake, dispatcher=RecordingDispatcher()
+        )
 
     app.dependency_overrides[task_control_env] = env
     yield fake
@@ -65,15 +69,41 @@ def csrf(client: httpx.AsyncClient) -> dict[str, str]:
     return {"X-CSRF-Token": client.cookies["kk_csrf"]}
 
 
-async def place(engine: AsyncEngine, task_id: str, status: str, *, lease: bool = False) -> None:
+async def place(
+    engine: AsyncEngine,
+    task_id: str,
+    status: str,
+    *,
+    lease: bool = False,
+    expired: bool = False,
+    status_reason: str | None = None,
+    cancel: bool = False,
+    pause: bool = False,
+    checkpoint: dict[str, Any] | None = None,
+) -> None:
+    """Puts the task in ``status`` past the writer backstop. ``lease`` holds it with a live lease, ``expired``
+    with a dead one (both leave ``lease_owner`` set); ``cancel``/``pause`` set the flags."""
+    holds = lease or expired
     async with engine.begin() as conn:
         await conn.execute(text("SELECT set_config('kk.status_writer', 'transition', true)"))
         await conn.execute(
             text(
-                "UPDATE tasks SET status = :s, lease_owner = CASE WHEN :l THEN 'w-1' END, "
-                "lease_expires_at = CASE WHEN :l THEN now() + interval '60 seconds' END WHERE id = :id"
+                "UPDATE tasks SET status = :s, status_reason = :r, cancel_requested = :c, "
+                "pause_requested = :p, checkpoint = CAST(:k AS jsonb), "
+                "lease_owner = CASE WHEN :h THEN 'w-1' END, "
+                "lease_expires_at = CASE WHEN :h THEN now() + CASE WHEN :x THEN interval '-60 seconds' "
+                "ELSE interval '60 seconds' END END WHERE id = :id"
             ),
-            {"s": status, "l": lease, "id": uuid.UUID(task_id)},
+            {
+                "s": status,
+                "r": status_reason,
+                "c": cancel,
+                "p": pause,
+                "k": json.dumps(checkpoint if checkpoint is not None else {}),
+                "h": holds,
+                "x": expired,
+                "id": uuid.UUID(task_id),
+            },
         )
 
 

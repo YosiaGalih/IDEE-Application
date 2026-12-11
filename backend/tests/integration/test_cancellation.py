@@ -50,6 +50,7 @@ from tests.integration.test_task_cancel_api import CANCEL, csrf, one_task, place
 from tests.integration.test_tasks_api import open_gate, sql  # noqa: F401
 from tests.runtime_fakes import FakeProviders, RecordingBus, SlowProvider, scripted, text_turn
 from tests.security.test_runtime_gate import worker
+from tests.task_control_fakes import RecordingDispatcher
 from tests.usage_fakes import PRICING
 
 WAIT_S = 10.0  # the bound of every wait of a test (a hang fails the test, never the run)
@@ -79,7 +80,12 @@ def install_sandbox(app: FastAPI) -> Iterator[Callable[..., FakeSandboxClient]]:
         fake = FakeSandboxClient(**kwargs)
 
         def env(audit: AuditDep) -> TaskControlEnv:
-            return TaskControlEnv(sessions=app.state.dependencies.sessions, audit=audit, sandbox=fake)
+            return TaskControlEnv(
+                sessions=app.state.dependencies.sessions,
+                audit=audit,
+                sandbox=fake,
+                dispatcher=RecordingDispatcher(),
+            )
 
         app.dependency_overrides[task_control_env] = env
         return fake
