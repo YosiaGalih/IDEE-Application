@@ -110,6 +110,14 @@ Penantian di akhir job `run_task` (`execute_task`, `app/worker/jobs.py`) terhada
 **Sweep dispatch**:
 Job beat (`dispatch_sweep`, tiap 30 dtk) yang mengirim ulang task `draft|queued` yang pernah di-dispatch (`checkpoint.dispatch.at`) tetapi lease-nya mati dan sudah lewat masa tunggu 60 dtk, karena job `run_task`-nya hilang; berbeda dari sweep recovery, yang memulihkan task `running|validating` yang lease-nya kedaluwarsa.
 
+**Pembatalan hibrida**:
+Pembagian penulis status `cancelled` (WP-3.2f1, spec §16.7.2 #101): di bawah kunci baris API memasang `cancel_requested` lalu men-`transition` sendiri **hanya bila task tanpa lease hidup**; dengan lease hidup, engine pemilik lease yang menulis `cancelled` (di claim, batas langkah, atau pelepasan lease), dan recovery bila worker mati. Respons API untuk task ber-lease bisa masih `running` dengan `cancel_requested=true` ("membatalkan…").
+_Avoid_: "API membatalkan task" tanpa kualifikasi, dan menyebut flag itu status
+
+**Jembatan cancel**:
+Jalur yang membawa flag `cancel_requested` dari API sampai menghentikan langkah yang sedang berjalan: heartbeat engine membaca flag lewat `renew_lease_flags` dan memicu `StepContext.cancel` (token milik engine, baru per percobaan langkah), yang diteruskan `AgentStep` ke runtime; paralelnya API memanggil `sandbox.kill_task` sesudah commit. Latensi ≤ `HEARTBEAT_SECONDS`.
+_Avoid_: mencampurnya dengan `CancelToken` runtime milik run, atau dengan `LeaseHeartbeat` runtime (tidak membaca flag)
+
 **Iterasi**:
 Putaran ke-n pengerjaan satu task (`tasks.iteration`, mulai 1), naik pada `request-changes` atau remediation; berbeda dari iterasi tool di dalam satu agent run.
 _Avoid_: mencampurnya dengan `max_tool_iterations`
@@ -121,10 +129,13 @@ Riwayat chat satu user di satu project (`conversations`, `messages`); hanya pemb
 Pesan chat dengan `create_task=true` yang membuat task `draft` di transaksi yang sama dengan pesannya, dengan `source="chat"` dan `conversation_id` terisi.
 
 **`interrupted`**:
-Status task yang berhenti di tengah jalan dan dapat dilanjutkan (`POST /resume`): lease habis, worker mati, jeda user, take-over, provider belum siap, atau titik berhenti `validation_unavailable`; berbeda dari `failed` (gagal) dan `cancelled` (dibatalkan user).
+Status task yang berhenti di tengah jalan dan dapat dilanjutkan (`POST /resume`, 202): lease habis, worker mati, jeda user, take-over, atau provider belum siap. Dua pengecualian: `validation_unavailable`, dan `no_remaining_step` bila semua langkah eksekusi sudah selesai (R-G1). Keduanya dijawab 409; yang pertama sampai S5 dibangun. Berbeda dari `failed` (gagal) dan `cancelled` (dibatalkan user).
 
 **`paused`**:
-Bukan status: jeda atas permintaan user (ADR-031, `pause_requested`) yang berhenti di batas langkah dan tampil sebagai task `interrupted` dengan `status_reason=paused_by_user`; `resume` mengembalikannya ke `queued`.
+Bukan status: jeda atas permintaan user (ADR-031, `pause_requested`; terealisasi di WP-3.2f2 lewat `POST /tasks/{id}/pause`, 200) yang berhenti di batas langkah dan tampil sebagai task `interrupted` dengan `status_reason=paused_by_user`; `resume` mengembalikannya ke `queued`. Tanpa lease hidup task langsung `interrupted`; langkah yang sedang berjalan tidak dipotong.
+
+**Retry**:
+Resume atas task `failed` (`POST /tasks/{id}/resume`): `failed → draft` bila task gagal saat planning, selain itu `failed → queued`. Rutenya dibaca dari dua event status terakhir task (N78); bila tidak dapat ditentukan, jawabannya 409 `retry_route_unknown`. Status akhirnya beralasan `resumed_by_user`, kolom error dihapus, dan retry `→ draft` membuang langkah planning serta plan lama dari checkpoint.
 
 **Validasi belum tersedia (`validation_unavailable`)**:
 Titik berhenti jujur setelah S4 selama S5 belum ada: perubahan sudah dikomit di branch `kk/task-…`, task menjadi `interrupted` dengan `status_reason=validation_unavailable`, tidak pernah `validating` atau `completed`, dan `POST /resume` menjawab 409 sampai S5 dibangun.

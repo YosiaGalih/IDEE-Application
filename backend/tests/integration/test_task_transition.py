@@ -19,8 +19,20 @@ from app.models.audit import AuditEvent
 from app.models.identity import User
 from app.models.projects import Project
 from app.models.tasks import Task, TaskEvent
-from app.workflow.states import Actor, TaskStatus, fail_task, transition
+from app.workflow.states import (
+    ALLOWED,
+    PAUSABLE,
+    Actor,
+    TaskStatus,
+    fail_task,
+    invalid_transition,
+    transition,
+)
 from tests.conftest import reset_data
+from tests.integration.test_states_transition import (  # noqa: F401 - the matrix's fixture and setup
+    project,
+    task_in,
+)
 
 ACTOR = Actor("system", "orchestrator")
 AUDIT = AuditWriter(Redactor())
@@ -223,6 +235,65 @@ async def test_retry_after_failure_clears_completed_at(session: AsyncSession, ta
     assert task.completed_at is not None
     task = await walk(session, task_id, S.QUEUED, S.RUNNING)
     assert task.completed_at is None and task.iteration == 1
+
+
+async def test_retry_to_draft_clears_completed_at(session: AsyncSession, task_id: uuid.UUID) -> None:
+    """ADR-076: a retry back to planning starts a run that has not finished; the iteration stays (#106)."""
+    S = TaskStatus
+    task = await walk(session, task_id, S.FAILED)
+    assert task.completed_at is not None
+    task = await walk(session, task_id, S.DRAFT)
+    assert task.completed_at is None and task.iteration == 1
+    fresh = await load(session, task_id)
+    assert (fresh.status, fresh.completed_at, fresh.iteration) == ("draft", None, 1)
+
+
+EDGES = [(source, target) for source in TaskStatus for target in sorted(ALLOWED[source])]
+
+
+@pytest.mark.parametrize(("source", "target"), EDGES, ids=[f"{s.value}->{t.value}" for s, t in EDGES])
+async def test_the_pause_flag_lives_only_in_pausable(
+    session: AsyncSession,
+    project: tuple[uuid.UUID, uuid.UUID],  # noqa: F811 - the fixture of the transition matrix
+    source: TaskStatus,
+    target: TaskStatus,
+) -> None:
+    """P3: ``transition`` resets ``pause_requested`` on every edge into a status outside ``PAUSABLE``, in the
+    row and in the local object, so a stale flag never pauses a later run unasked."""
+    task = await task_in(session, project, source)
+    # Set the way the pause API sets it: a plain UPDATE, without the version bump (R-F8).
+    await session.execute(text("UPDATE tasks SET pause_requested = true WHERE id = :id"), {"id": task.id})
+    await session.commit()
+    await session.refresh(task)
+    assert task.pause_requested is True
+    await transition(session, task, target, reason=None, actor=ACTOR, audit=AUDIT)
+    assert task.pause_requested is (target in PAUSABLE)
+    await session.commit()
+    stored = await session.scalar(text("SELECT pause_requested FROM tasks WHERE id = :id"), {"id": task.id})
+    assert stored is (target in PAUSABLE)
+
+
+async def test_invalid_transition_matches_the_refusal(session: AsyncSession, task_id: uuid.UUID) -> None:
+    """The control writers raise ``invalid_transition`` before ``transition`` would: the same 409."""
+    S = TaskStatus
+    task = await walk(session, task_id, S.PLANNED, S.QUEUED)
+    with pytest.raises(AppError) as caught:
+        await transition(session, task, S.INTERRUPTED, reason=None, actor=ACTOR, audit=AUDIT)
+    built = invalid_transition(S.QUEUED, S.INTERRUPTED)
+    refused = caught.value
+    assert (built.code, built.http_status, built.message, built.details, built.headers) == (
+        refused.code,
+        refused.http_status,
+        refused.message,
+        refused.details,
+        refused.headers,
+    )
+    assert (built.code, built.http_status, built.message, built.details) == (
+        "INVALID_TRANSITION",
+        409,
+        "A task cannot move from queued to interrupted",
+        [{"from": "queued", "to": "interrupted"}],
+    )
 
 
 async def test_deleted_task_is_not_found(session: AsyncSession, task_id: uuid.UUID) -> None:

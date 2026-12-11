@@ -26,7 +26,7 @@ import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ValidationError
 from sqlalchemy import func, or_, select, update
@@ -842,7 +842,14 @@ class ToolGateway:
         )
 
     async def _event(
-        self, session: AsyncSession, ctx: ToolContext, row: ToolCall, kind: str, summary: str | None
+        self,
+        session: AsyncSession,
+        ctx: ToolContext,
+        row: ToolCall,
+        # A Literal, so the event guard (tests/unit/test_task_event_writer_guard.py) and pyright keep every
+        # caller to the two tool events: never ``task.status_changed`` (AG-13 LOW-3).
+        kind: Literal["tool.call_started", "tool.call_finished"],
+        summary: str | None,
     ) -> None:
         payload: dict[str, Any] = {
             "tool_call_id": str(row.id),

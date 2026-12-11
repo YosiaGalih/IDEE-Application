@@ -70,7 +70,9 @@ async def make_task(engine: AsyncEngine):  # type: ignore[no-untyped-def]
         await session.commit()
         owner_id, project_id = owner.id, project.id
 
-    async def create(status: str, lease: str | None, *, cancel: bool = False) -> uuid.UUID:
+    async def create(
+        status: str, lease: str | None, *, cancel: bool = False, pause: bool = False
+    ) -> uuid.UUID:
         async with make_sessionmaker(engine)() as session:
             task = Task(
                 project_id=project_id, title="t", prompt="p", workflow_type="create", created_by=owner_id
@@ -81,11 +83,12 @@ async def make_task(engine: AsyncEngine):  # type: ignore[no-untyped-def]
             await session.execute(text("SELECT set_config('kk.status_writer', 'transition', true)"))
             await session.execute(
                 text(
-                    "UPDATE tasks SET status = :s, cancel_requested = :c, lease_owner = 'w-old', "
+                    "UPDATE tasks SET status = :s, cancel_requested = :c, pause_requested = :p, "
+                    "lease_owner = 'w-old', "
                     "lease_expires_at = now() + CAST(CAST(:l AS text) AS interval) "
                     "WHERE id = :id"
                 ),
-                {"s": status, "c": cancel, "l": lease, "id": task.id},
+                {"s": status, "c": cancel, "p": pause, "l": lease, "id": task.id},
             )
             await session.commit()
             return task.id
@@ -132,6 +135,7 @@ async def test_task_recovered_is_logged_with_the_expiry_and_never_the_lease_owne
         await recover_expired(make_sessionmaker(engine), Recorder(), AUDIT)
     [recovered] = [e for e in logs if e["event"] == "task_recovered"]
     assert (recovered["task_id"], recovered["to"]) == (str(task_id), "interrupted")
+    assert recovered["reason"] == "lease_expired"
     assert recovered["lease_expired_at"] is not None
     assert "w-old" not in repr(logs)
     assert "lease_owner" not in recovered
@@ -139,6 +143,42 @@ async def test_task_recovered_is_logged_with_the_expiry_and_never_the_lease_owne
 
 async def test_cancel_requested_becomes_cancelled(engine: AsyncEngine, make_task) -> None:  # type: ignore[no-untyped-def]
     task_id = await make_task("running", "-5 seconds", cancel=True)
+    await recover_expired(make_sessionmaker(engine), Recorder(), AUDIT)
+    assert await status_of(engine, task_id) == ("cancelled", "cancel_requested", None)
+
+
+async def test_pause_requested_becomes_paused_by_user(engine: AsyncEngine, make_task) -> None:  # type: ignore[no-untyped-def]
+    task_id = await make_task("running", "-5 seconds", pause=True)
+    with capture_logs() as logs:
+        await recover_expired(make_sessionmaker(engine), Recorder(), AUDIT)
+    assert await status_of(engine, task_id) == ("interrupted", "paused_by_user", None)
+    async with engine.connect() as conn:
+        row = (
+            await conn.execute(
+                text("SELECT pause_requested, lease_expires_at FROM tasks WHERE id = :id"), {"id": task_id}
+            )
+        ).one()
+        actors = (
+            (
+                await conn.execute(
+                    text(
+                        "SELECT actor_id FROM audit_events "
+                        "WHERE action = 'task.status_changed' AND resource_id = :id"
+                    ),
+                    {"id": str(task_id)},
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert (row.pause_requested, row.lease_expires_at) == (False, None)
+    assert actors == ["recovery"]
+    [recovered] = [e for e in logs if e["event"] == "task_recovered"]
+    assert recovered["reason"] == "paused_by_user"
+
+
+async def test_cancel_wins_over_pause_in_recovery(engine: AsyncEngine, make_task) -> None:  # type: ignore[no-untyped-def]
+    task_id = await make_task("running", "-5 seconds", cancel=True, pause=True)
     await recover_expired(make_sessionmaker(engine), Recorder(), AUDIT)
     assert await status_of(engine, task_id) == ("cancelled", "cancel_requested", None)
 

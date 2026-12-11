@@ -316,9 +316,9 @@ Gejala: worker `unhealthy`/restart loop, task tidak bergerak, event SSE berhenti
 
 1. `make logs SERVICE=worker` — cari OOM (`docker inspect --format '{{.State.OOMKilled}}' kodekantor-worker-1`), error koneksi Redis/PostgreSQL, atau traceback.
 2. `docker compose -f infra/compose.yml --env-file .env restart worker` (atau `up -d worker` bila konfigurasi berubah).
-3. Recovery otomatis: `scheduler` menjalankan sweep tiap 30 dtk — task `running|validating` dengan lease kedaluwarsa → `interrupted` (atau `cancelled` bila `cancel_requested`); agent run yang menggantung → `failed(interrupted)`.
+3. Recovery otomatis: `scheduler` menjalankan sweep tiap 30 dtk — task `running|validating` dengan lease kedaluwarsa → `interrupted` (alasan `lease_expired`, atau `paused_by_user` bila user sudah meminta jeda; `cancelled` bila `cancel_requested`); agent run yang menggantung → `failed(interrupted)`.
 4. Bila scheduler juga mati: jalankan manual `docker compose -f infra/compose.yml --env-file .env exec worker python -m app.cli recover`.
-5. Resume task dari UI (atau `POST /api/v1/tasks/{id}/resume`) — lanjut dari checkpoint; langkah yang sudah selesai tidak diulang.
+5. Resume task dari UI (atau `POST /api/v1/tasks/{id}/resume`, jawaban 202) — lanjut dari checkpoint; langkah yang sudah selesai tidak diulang. `meta.dispatch` `deferred` berarti kiriman gagal dan sweep dispatch mengirimnya ulang. 409 `no_remaining_step`: semua langkah sudah selesai, tidak ada yang dilanjutkan; 409 `validation_unavailable`: task berhenti menunggu validasi dan belum dapat di-resume. Untuk menghentikan task dengan rapi sebelum restart worker, `POST /api/v1/tasks/{id}/pause` (200): task `running` berhenti di batas langkah berikutnya sebagai `interrupted paused_by_user`, lalu resume sesudah worker kembali. Catatan: pause menunggu langkah yang sedang berjalan selesai (N80); dengan pipeline satu langkah, pause yang mendarat sesudah `implement` membuat resume dijawab 409 `no_remaining_step`. Tanpa lease hidup (worker sudah mati) pause langsung menulis `interrupted paused_by_user`; log `task_paused` dengan `lease_expired_at` mencatat kapan lease pemegang lama habis.
 6. OOM berulang → turunkan `CELERY_WORKER_CONCURRENCY`/`MAX_ACTIVE_TASKS` atau naikkan limit memori worker (ADR-010).
 
 ### 10.2 Container sandbox tersangkut

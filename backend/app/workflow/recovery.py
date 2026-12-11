@@ -24,15 +24,15 @@ import uuid
 from dataclasses import dataclass
 from datetime import timedelta
 
-from sqlalchemy import ColumnElement, SQLColumnExpression, and_, exists, func, or_, select, update
+from sqlalchemy import ColumnElement, SQLColumnExpression, and_, exists, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.audit import AuditWriter
 from app.core.events import EventBus, commit_and_publish
 from app.core.logging import get_logger
 from app.models.tasks import Task
-from app.workflow.lease import LEASE_SECONDS
-from app.workflow.states import Actor, TaskStatus, transition
+from app.workflow.lease import LEASE_SECONDS, clear_lease
+from app.workflow.states import CANCEL_REASON, PAUSE_REASON, Actor, TaskStatus, transition
 
 ACTOR = Actor("system", "recovery")
 NO_LEASE_GRACE = timedelta(seconds=LEASE_SECONDS)
@@ -131,26 +131,23 @@ async def _recover_one(
         cancel = task.cancel_requested
         lease_expired_at = task.lease_expires_at
         target = TaskStatus.CANCELLED if cancel else TaskStatus.INTERRUPTED
+        reason = CANCEL_REASON if cancel else PAUSE_REASON if task.pause_requested else "lease_expired"
         await transition(
             db,
             task,
             target,
-            reason="cancel_requested" if cancel else "lease_expired",
+            reason=reason,
             actor=ACTOR,
             audit=audit,
         )
-        await db.execute(
-            update(Task)
-            .where(Task.id == task_id)
-            .values(lease_owner=None, lease_expires_at=None)
-            .execution_options(synchronize_session=False)
-        )
+        await clear_lease(db, task_id)
         await commit_and_publish(db, bus)
         # When the lease ran out: the trail an operator needs after a crash (ids only, never the owner).
         logger.info(
             "task_recovered",
             task_id=str(task_id),
             to=target.value,
+            reason=reason,
             lease_expired_at=lease_expired_at.isoformat() if lease_expired_at else None,
         )
         return True

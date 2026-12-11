@@ -133,6 +133,7 @@ async def test_create_returns_202_with_a_draft_task(owner: httpx.AsyncClient, op
     assert data["plan"] is None and data["clarification_questions"] == []
     assert data["pending_approval"] is None and data["latest_acceptance"] is None
     assert data["last_event_seq"] == 0 and data["error"] is None and data["cancel_requested"] is False
+    assert data["pause_requested"] is False
     assert data["created_by"]["display_name"] == "Tira"
     assert data["context_refs"] == []
 

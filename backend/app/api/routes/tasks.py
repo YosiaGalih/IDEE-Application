@@ -17,13 +17,13 @@ from typing import Annotated, Any, Literal
 import structlog
 from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.requests import ClientDisconnect
 from starlette.responses import StreamingResponse
 from starlette.types import Receive, Scope, Send
 
 from app.agents.contracts import WorkflowType  # == WORKFLOW_TYPES
-from app.api.deps import CurrentActor, StreamActor, dependencies, require_project_permission
+from app.api.deps import AuditDep, CurrentActor, StreamActor, dependencies, require_project_permission
 from app.api.routes.approval_out import ApprovalOut
 from app.api.routes.dashboard import UsageOut
 from app.api.routes.projects import EnvDep, _respond
@@ -32,10 +32,11 @@ from app.core.csrf import SESSION_COOKIE
 from app.core.errors import AppError, request_id_of
 from app.core.logging import get_logger
 from app.models.enums import TASK_STATUSES
-from app.services import task_events, tasks
+from app.services import task_control, task_events, tasks
 from app.services.context_refs import MAX_CONTEXT_REFS, ContextRef
 from app.services.project_budget import BudgetDefaults
 from app.services.projects import PAGE_SIZE_MAX, Actor
+from app.services.task_control import TaskControlEnv
 from app.services.task_events import HISTORY_LIMIT_MAX, STREAM_CLOSE_GRACE_S, StreamSlot, stream_frames
 from app.services.tasks import PROMPT_MAX, TITLE_MAX, TaskCreate, TaskSummary, TaskView
 
@@ -111,6 +112,7 @@ class TaskOut(BaseModel):
     latest_acceptance: None
     last_event_seq: int
     cancel_requested: bool
+    pause_requested: bool
     context_refs: list[dict[str, Any]]
 
     @classmethod
@@ -148,6 +150,7 @@ class TaskOut(BaseModel):
             latest_acceptance=None,
             last_event_seq=view.last_event_seq,
             cancel_requested=view.cancel_requested,
+            pause_requested=view.pause_requested,
             context_refs=view.context_refs,
         )
 
@@ -372,3 +375,82 @@ async def create_task(
         iteration_max=settings.task_max_iterations,
     )
     return _respond(request, TaskOut.of(view).model_dump(mode="json"), status_code=202, status="accepted")
+
+
+# AG-13 L1: the class of _MESSAGE_FORBIDDEN in app/gitops/adapter.py. NUL would be a 500 in the audit's JSONB;
+# the other C0 controls and DEL would reach an auditor's screen. Tab, LF and CR stay.
+_REASON_FORBIDDEN = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+class CancelIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: Annotated[str | None, Field(max_length=200)] = None
+
+    @field_validator("reason")
+    @classmethod
+    def _no_control_characters(cls, reason: str | None) -> str | None:
+        if reason is not None and _REASON_FORBIDDEN.search(reason):
+            raise ValueError("reason must not contain control characters")
+        return reason
+
+
+def task_control_env(request: Request, audit: AuditDep) -> TaskControlEnv:
+    deps = dependencies(request)
+    return TaskControlEnv(
+        sessions=deps.sessions, audit=audit, sandbox=deps.sandbox, dispatcher=deps.dispatcher
+    )
+
+
+@router.post("/tasks/{task_id}/cancel")
+async def cancel_task(
+    request: Request,
+    task_id: uuid.UUID,
+    actor: CurrentActor,
+    env: Annotated[TaskControlEnv, Depends(task_control_env)],
+    body: CancelIn | None = None,
+) -> JSONResponse:
+    """Not gated by ``ensure_engine_available``: a cancel must work whatever the engine flag (#111).
+    ``meta.kill`` says what the kill of the task's sandbox runs did (R9)."""
+    result = await task_control.cancel_task(
+        env,
+        actor,
+        task_id,
+        reason=body.reason if body is not None else None,
+        iteration_max=request.app.state.settings.task_max_iterations,
+    )
+    return _respond(request, TaskOut.of(result.view).model_dump(mode="json"), meta={"kill": result.kill})
+
+
+@router.post("/tasks/{task_id}/pause")
+async def pause_task(
+    request: Request,
+    task_id: uuid.UUID,
+    actor: CurrentActor,
+    env: Annotated[TaskControlEnv, Depends(task_control_env)],
+) -> JSONResponse:
+    """Not gated by ``ensure_engine_available``: a pause works whatever the engine flag. A body is ignored."""
+    view = await task_control.pause_task(
+        env, actor, task_id, iteration_max=request.app.state.settings.task_max_iterations
+    )
+    return _respond(request, TaskOut.of(view).model_dump(mode="json"))
+
+
+@router.post("/tasks/{task_id}/resume")
+async def resume_task(
+    request: Request,
+    task_id: uuid.UUID,
+    actor: CurrentActor,
+    env: Annotated[TaskControlEnv, Depends(task_control_env)],
+) -> JSONResponse:
+    """Gated by the engine flag inside the service. ``meta.dispatch`` is ``sent`` or ``deferred``."""
+    result = await task_control.resume_task(
+        env, actor, task_id, iteration_max=request.app.state.settings.task_max_iterations
+    )
+    return _respond(
+        request,
+        TaskOut.of(result.view).model_dump(mode="json"),
+        status_code=202,
+        status="accepted",
+        meta={"dispatch": result.dispatch},
+    )

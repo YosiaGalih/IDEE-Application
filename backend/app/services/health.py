@@ -21,10 +21,11 @@ from app.core.config import Settings
 from app.core.db import make_engine, make_sessionmaker
 from app.core.logging import get_logger
 from app.gitops.adapter import GitAdapter
-from app.sandbox.client import HttpSandboxClient
+from app.sandbox.client import HttpSandboxClient, SandboxClient
 from app.services.job_queue import CeleryJobQueue, JobQueue, SmokeQueue
 from app.services.projects import CreateGate
 from app.services.task_events import StreamSlots, TaskEventHub
+from app.workflow.dispatch import Dispatcher
 
 ReadinessCheck = Callable[[], Awaitable[bool]]
 
@@ -47,7 +48,7 @@ class Dependencies:
 
     engine: AsyncEngine
     redis: Redis
-    sandbox: HttpSandboxClient
+    sandbox: SandboxClient
     migration_heads: frozenset[str]
     sessions: async_sessionmaker[AsyncSession]
     git: GitAdapter = field(default_factory=GitAdapter)
@@ -56,6 +57,8 @@ class Dependencies:
     jobs: JobQueue | None = None
     # Provider smoke tests run in the worker, which holds the key (spec 3.1e Lead decision #3).
     smoke_jobs: SmokeQueue | None = None
+    # Hands a resumed task to the worker (task resume); the same Celery queue as ``jobs``.
+    dispatcher: Dispatcher | None = None
     # Live task events (SSE). Built here, started by the app lifespan; None or not started in tests,
     # and routes must work without a running hub.
     hub: TaskEventHub | None = None
@@ -84,6 +87,7 @@ class Dependencies:
             sessions=make_sessionmaker(engine),
             jobs=(queue := CeleryJobQueue(settings.redis_url)),
             smoke_jobs=queue,
+            dispatcher=queue,
             hub=TaskEventHub(settings.redis_url),
         )
 

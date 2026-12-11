@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import os
 import stat
+import threading
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from app.gitops.adapter import GREP_MEMORY_LIMIT, Author, GitAdapter, GitTarget
+from app.gitops import adapter as adapter_module
+from app.gitops.adapter import GREP_MEMORY_LIMIT, Author, GitAdapter, GitTarget, GrepResult
 from app.gitops.errors import GitError, GitInputError
 
 ME = Author("Dev", "dev@example.test")
@@ -826,31 +830,57 @@ async def test_a_cut_output_returns_promptly_every_time(git: GitAdapter, repo: G
         assert time.monotonic() - started < 3
 
 
-async def test_grep_parses_off_the_event_loop(git: GitAdapter, repo: GitTarget) -> None:
-    """AG-13 M2: a large output (the index job reads up to 64 MiB) is parsed in a thread."""
+async def test_grep_parses_off_the_event_loop(
+    git: GitAdapter, repo: GitTarget, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AG-13 M2: a large output (the index job reads up to 64 MiB) is parsed in a thread.
+
+    Proof 1 is deterministic: the parser runs on a thread other than the event loop's. Proof 2 measures the
+    loop's gaps with the cyclic GC paused for the measurement window. Without that pause the gaps measured
+    the collector, not the parser: the parser's 300k+ objects trigger generation-2 collections that walk the
+    whole process heap while holding the GIL, so the pause grew with the heap the rest of the suite had built
+    (0.53-0.59 s in full runs and in CI, never alone; reproduced with a synthetic heap: 0.07 s at 0 extra
+    objects, 0.21 s at 5 M)."""
+    loop_thread = threading.get_ident()
+    parser_threads: list[int] = []
+    parse = adapter_module._parse_grep
+
+    def recording_parse(*args: Any, **kwargs: Any) -> GrepResult:
+        parser_threads.append(threading.get_ident())
+        return parse(*args, **kwargs)
+
+    monkeypatch.setattr(adapter_module, "_parse_grep", recording_parse)
     for index in range(200):
         write(repo.repo / f"p{index}.txt", "e e e e\n" * 4000)
-    grep = asyncio.ensure_future(
-        git.grep(
-            repo,
-            ["e"],
-            commit=None,
-            fixed=True,
-            ignore_case=False,
-            only_matching=False,
-            timeout_s=30,
-            max_output=16 << 20,
+    collecting = gc.isenabled()
+    gc.disable()
+    try:
+        grep = asyncio.ensure_future(
+            git.grep(
+                repo,
+                ["e"],
+                commit=None,
+                fixed=True,
+                ignore_case=False,
+                only_matching=False,
+                timeout_s=30,
+                max_output=16 << 20,
+            )
         )
-    )
-    gaps: list[float] = []
-    last = time.monotonic()
-    while not grep.done():
-        await asyncio.sleep(0.005)
-        now = time.monotonic()
-        gaps.append(now - last)
-        last = now
-    result = await grep
+        gaps: list[float] = []
+        last = time.monotonic()
+        while not grep.done():
+            await asyncio.sleep(0.005)
+            now = time.monotonic()
+            gaps.append(now - last)
+            last = now
+        result = await grep
+    finally:
+        if collecting:
+            gc.enable()
     assert len(result.matches) > 300_000
+    assert len(parser_threads) == 1
+    assert parser_threads[0] != loop_thread
     assert max(gaps) < 0.5
 
 

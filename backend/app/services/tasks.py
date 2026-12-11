@@ -106,6 +106,7 @@ class TaskView:
     created_by: dict[str, Any]
     iteration_max: int
     cancel_requested: bool
+    pause_requested: bool
     context_refs: list[dict[str, Any]]
 
 
@@ -411,6 +412,7 @@ async def task_view(session: AsyncSession, task: Task, *, iteration_max: int, ac
         },
         iteration_max=iteration_max,
         cancel_requested=task.cancel_requested,
+        pause_requested=task.pause_requested,
         context_refs=list(task.context_refs),
     )
 
