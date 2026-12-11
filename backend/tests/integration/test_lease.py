@@ -24,6 +24,7 @@ from app.workflow.lease import (
     LeaseLost,
     _is_lock_timeout,
     claim_lease,
+    clear_lease,
     release_lease,
     renew_lease,
     renew_lease_flags,
@@ -341,3 +342,15 @@ async def test_renew_lease_flags_raises_like_renew_lease(
     finally:
         event.remove(engine.sync_engine, "before_cursor_execute", record)
     assert statements == []  # no SQL at all for the revoked owner
+
+
+async def test_clear_lease_empties_both_columns(engine: AsyncEngine, task_ids: list[uuid.UUID]) -> None:
+    """F11: no owner condition, so it clears the lease of any worker."""
+    await claim(engine, task_ids[0], "w1")
+    sessions = make_sessionmaker(engine)
+    async with sessions() as session:
+        await clear_lease(session, task_ids[0])
+        await session.commit()
+    async with sessions() as session:
+        task = await session.get(Task, task_ids[0])
+        assert task is not None and task.lease_owner is None and task.lease_expires_at is None

@@ -20,6 +20,7 @@ from app.models.tasks import Task
 from app.workflow import dispatch as dispatch_module
 from app.workflow.dispatch import DISPATCH_GRACE_S, DispatchResult, redispatch_orphans
 from tests.conftest import reset_data
+from tests.task_control_fakes import RecordingDispatcher
 
 OLD = timedelta(seconds=DISPATCH_GRACE_S * 5)
 MAX_ACTIVE = 100  # generous: capacity is not what these tests look at
@@ -27,20 +28,6 @@ MAX_ACTIVE = 100  # generous: capacity is not what these tests look at
 
 def at(age: timedelta) -> str:
     return (datetime.now(UTC) - age).isoformat()
-
-
-class RecordingDispatcher:
-    def __init__(self, fail: set[uuid.UUID] | None = None, raises: BaseException | None = None) -> None:
-        self.sent: list[uuid.UUID] = []
-        self._fail = fail or set()
-        self._raises = raises
-
-    async def enqueue_task(self, task_id: uuid.UUID) -> None:
-        if self._raises is not None:
-            raise self._raises
-        if task_id in self._fail:
-            raise RuntimeError("broker secret-host:6379 refused")
-        self.sent.append(task_id)
 
 
 @pytest.fixture

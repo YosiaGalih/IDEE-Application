@@ -260,3 +260,13 @@ async def release_lease(db: AsyncSession, task_id: uuid.UUID, worker_id: str) ->
     if released is None:
         logger.warning("lease_release_not_owner", task_id=str(task_id))
     return released is not None
+
+
+async def clear_lease(db: AsyncSession, task_id: uuid.UUID) -> None:
+    """Empty the lease columns whoever holds them (recovery, direct pause); no owner check."""
+    await db.execute(
+        update(Task)
+        .where(Task.id == task_id)
+        .values(lease_owner=None, lease_expires_at=None)
+        .execution_options(synchronize_session=False)
+    )
