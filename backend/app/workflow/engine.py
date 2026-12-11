@@ -9,6 +9,14 @@ One delivery:
 After the claim, each write around a step is a short transaction that first renews the lease and re-reads the
 status, so no session is open while a step runs, nothing is written once the lease is lost (``LeaseLost``: the
 recovery sweep owns the task), and a status changed from outside only releases the lease.
+
+The same locked read takes the stop requests, the cancel first (spec §16.7.2 #105, §16.7.5 C):
+- a set cancel flag writes ``cancelled`` at every write around a step and drops a step's result;
+- a set pause flag writes ``interrupted paused_by_user`` only at a step boundary of a ``PAUSABLE`` status:
+  before a step starts, when the delivery limit stops the run between steps (P13), and at the release of a
+  delivery that ends without a write of its own (exhausted pipeline, abandoned step). A step's own result is
+  never dropped for a pause: a done step is recorded (R-T3g) and the pause lands at the next boundary.
+The heartbeat fires a step's cancel token for a cancel only, never for a pause (#103).
 """
 
 from __future__ import annotations
@@ -43,11 +51,23 @@ from app.workflow.lease import (
     renew_lease_flags,
     revoke_lease_owner,
 )
-from app.workflow.states import CANCEL_REASON, Actor, TaskStatus, check_error_code, fail_task, transition
+from app.workflow.states import (
+    CANCEL_REASON,
+    PAUSABLE,
+    PAUSE_REASON,
+    Actor,
+    TaskStatus,
+    check_error_code,
+    fail_task,
+    transition,
+)
+from app.workflow.states import VALIDATION_UNAVAILABLE as VALIDATION_UNAVAILABLE
 
 # LeaseLost and TaskStatus are also what a step takes from this module (spec §16.6.6 R-D3): the step packages
 # never import app.workflow.lease or app.workflow.states (import-linter contract); a test pins the identity.
-# CANCEL_REASON, the reason of every cancelled write (the API's and recovery's too, #105), comes from states.
+# So is VALIDATION_UNAVAILABLE, the reason a step interrupts a run with while validation is missing (3.2e).
+# CANCEL_REASON, the reason of every cancelled write (the API's and recovery's too, #105), and PAUSE_REASON,
+# that of every paused write (the API's and recovery's too), come from states: one definition each (D4).
 ACTOR = Actor("system", "engine")
 MAX_PLANNING_ATTEMPTS = 3
 # Spec §16.4 #76: a wall-clock bound on every engine transaction, over the server-side lock and statement
@@ -97,6 +117,7 @@ Stopped = Literal[
     "step_result_invalid",
     "duration_exceeded",
     "cancelled",
+    "paused",
 ]
 
 logger = get_logger(__name__)
@@ -170,10 +191,13 @@ class StepResult:
 class StepAbandoned(Exception):
     """Raised by a step that gives up without a result (spec §16.5).
 
-    The engine releases the lease, logs ``step_abandoned`` and writes nothing for the step: no status, event
-    or checkpoint. The delivery then returns normally. A ``draft`` task is sent again by the dispatch sweep,
-    and that claim counts a planning attempt. A ``running`` task is taken by the recovery sweep
-    (``interrupted lease_expired``, N49). ``reason`` is logged, so it follows the ``error_code`` pattern.
+    The engine logs ``step_abandoned`` and writes nothing for the step: no ``step_finished`` event and no
+    checkpoint. It then releases the lease under the lock (``_release_or_cancel``), where a set stop flag
+    lands at the boundary: a cancel flag as ``cancelled`` and, for a ``running`` task, a pause flag as
+    ``interrupted paused_by_user``, not through recovery's ``lease_expired``. Without a flag the delivery
+    returns normally: a ``draft`` task is sent again by the dispatch sweep, and that claim counts a planning
+    attempt; a ``running`` task is taken by the recovery sweep (``interrupted lease_expired``, N49).
+    ``reason`` is logged, so it follows the ``error_code`` pattern.
     """
 
     def __init__(self, reason: str) -> None:
@@ -219,6 +243,11 @@ class _DeliveryLimit(Exception):
 
 class _Cancelled(Exception):
     """The cancel flag was set: the engine wrote ``cancelled`` and released the lease (spec §16.7.2 #105)."""
+
+
+class _Paused(Exception):
+    """The pause flag was set at a step boundary: the engine wrote ``interrupted paused_by_user`` and released
+    the lease (spec §16.7.5 C)."""
 
 
 class _StatusChanged(Exception):
@@ -272,6 +301,8 @@ class TaskEngine:
             outcome.stopped = "status_changed"
         except _Cancelled:
             outcome.stopped = "cancelled"
+        except _Paused:
+            outcome.stopped = "paused"
         except asyncio.CancelledError:
             step = outcome.ran[-1] if outcome.ran else None
             logger.warning("task_engine_cancelled", task_id=str(task_id), step=step)
@@ -332,7 +363,7 @@ class TaskEngine:
         for step in todo:
             if loop.time() >= deadline:  # no step starts: an honest status, no step_finished (§16.5a #2)
                 self._log_limit(task_id, None, cancelled=False)
-                return await self._stop_before_step(task_id, status)
+                return await self._stop_before_step(task_id, status, step)
             # Before _start's renewal, so the heartbeat's H errs early.
             renewed_at = loop.time()
             context = await self._start(task_id, status, step)
@@ -371,11 +402,13 @@ class TaskEngine:
             return StepResult.interrupt(DURATION_EXCEEDED)
         return StepResult.fail(DURATION_EXCEEDED, DURATION_EXCEEDED_MESSAGE)
 
-    async def _stop_before_step(self, task_id: uuid.UUID, status: str) -> Stopped:
-        """The limit passed between steps: write the honest status, with no step events (none started)."""
+    async def _stop_before_step(self, task_id: uuid.UUID, status: str, step: str) -> Stopped:
+        """The limit passed between steps: write the honest status, with no step events (none started).
+
+        A boundary: a set flag lands first (P13), and ``task_paused`` names ``step``, the step not started."""
         ports = self._ports
         async with self._transaction() as db:
-            task = await self._locked(db, task_id, status)
+            task = await self._locked(db, task_id, status, boundary=True, next_step=step)
             if status == TaskStatus.RUNNING.value:
                 await transition(
                     db, task, TaskStatus.INTERRUPTED, reason=DURATION_EXCEEDED, actor=ACTOR, audit=ports.audit
@@ -388,15 +421,18 @@ class TaskEngine:
 
     async def _release_or_cancel(self, task_id: uuid.UUID, status: str, released: Stopped) -> Stopped:
         """Release the lease of a delivery that ends without a terminal write of its own, but first read the
-        cancel flag under the lock (R-F3, R-F4): ``cancelled`` when it is set, else ``released``. A lost lease
-        writes nothing (``lease_lost``); a status changed from outside only releases (``status_changed``)."""
+        stop flags under the lock (R-F3, R-F4): ``cancelled`` when the cancel flag is set, ``paused`` when the
+        pause flag is (a boundary, with no next step), else ``released``. A lost lease writes nothing
+        (``lease_lost``); a status changed from outside only releases (``status_changed``)."""
         try:
             async with self._transaction() as db:
-                await self._locked(db, task_id, status)
+                await self._locked(db, task_id, status, boundary=True)
                 await release_lease(db, task_id, self._ports.worker_id)
                 await commit_and_publish(db, self._ports.bus)
         except _Cancelled:
             return "cancelled"
+        except _Paused:
+            return "paused"
         except LeaseLost:
             logger.warning("task_lease_lost", task_id=str(task_id))
             return "lease_lost"
@@ -413,15 +449,30 @@ class TaskEngine:
             return "abandoned"
 
     async def _locked(
-        self, db: AsyncSession, task_id: uuid.UUID, status: str, *, finishing: tuple[str, str] | None = None
+        self,
+        db: AsyncSession,
+        task_id: uuid.UUID,
+        status: str,
+        *,
+        finishing: tuple[str, str] | None = None,
+        boundary: bool = False,
+        next_step: str | None = None,
     ) -> Task:
         """Renew the lease (raises ``LeaseLost``) and load the task, which must still be in ``status``.
 
         The renewal locks the row until the caller commits, so the status read stays true for its writes.
+        The reads come in this order: a changed status, then the cancel flag, then the pause flag.
+
         With the cancel flag set the task is written ``cancelled``, the lease released and the transaction
         committed, then ``_Cancelled`` is raised: the flag wins over every outcome but a lost lease. A
         ``finishing`` step (its name and the kind of its result) is then dropped in the same transaction:
         one ``step_finished`` event ``cancelled``, never a completed step.
+
+        The pause flag is read only at a ``boundary`` (``_start``, ``_stop_before_step``,
+        ``_release_or_cancel``) of a status in ``PAUSABLE`` (F9): the task is written ``interrupted
+        paused_by_user``, the lease released and the transaction committed, ``task_paused`` names
+        ``next_step`` (the step that will not start, or None), then ``_Paused`` is raised. ``_finish`` and
+        ``_claim`` never read it: a step's result wins, and a ``queued`` task is never flagged.
         """
         await renew_lease(db, task_id, self._ports.worker_id)
         task = await db.scalar(select(Task).where(Task.id == task_id))
@@ -441,6 +492,11 @@ class TaskEngine:
             await self._write_cancelled(db, task)
             await commit_and_publish(db, self._ports.bus)
             raise _Cancelled
+        if boundary and status in PAUSABLE and task.pause_requested:
+            await self._write_paused(db, task)
+            await commit_and_publish(db, self._ports.bus)
+            logger.info("task_paused", task_id=str(task_id), step=next_step)
+            raise _Paused
         return task
 
     async def _write_cancelled(self, db: AsyncSession, task: Task) -> None:
@@ -451,10 +507,19 @@ class TaskEngine:
         )
         await release_lease(db, task.id, self._ports.worker_id)
 
+    async def _write_paused(self, db: AsyncSession, task: Task) -> None:
+        """The engine's one write of a set pause flag (ADR-031): ``interrupted`` with ``PAUSE_REASON`` and the
+        lease released, in the caller's transaction (the caller commits). ``transition`` resets the flag."""
+        await transition(
+            db, task, TaskStatus.INTERRUPTED, reason=PAUSE_REASON, actor=ACTOR, audit=self._ports.audit
+        )
+        await release_lease(db, task.id, self._ports.worker_id)
+
     async def _start(self, task_id: uuid.UUID, status: str, step: str) -> StepContext | None:
         ports = self._ports
         async with self._transaction() as db:
-            task = await self._locked(db, task_id, status)
+            # A boundary: a set flag lands before the step starts (no step_started), even a missing step's.
+            task = await self._locked(db, task_id, status, boundary=True, next_step=step)
             if step not in ports.steps:
                 await self._fail(db, task, "step_unavailable", f"No step is registered as {step}")
                 await release_lease(db, task_id, ports.worker_id)
@@ -640,10 +705,15 @@ class TaskEngine:
         does not depend on a clock reading. ``last_ok`` is taken before its renewal, so the database lease
         cannot have run out before ``last_ok + lease``; the safety also covers the close of a cancelled
         connection (about 2 s).
+
+        The renewal also reads the stop flags. A cancel flag fires the step's token once (#102). A pause flag
+        never does (#103: a pause waits for the step boundary); it is only logged, ``task_pause_pending``,
+        once per step attempt (each attempt has its own heartbeat).
         """
         loop = asyncio.get_running_loop()
         beat = self._ports.heartbeat_s
         last_error: Exception | None = None  # the give-up names the failure that spent the margin
+        pause_noticed = False
         while True:
             give_up_at = last_ok + lease_duration().total_seconds() - self._ports.lease_safety_s
             if give_up_at - loop.time() <= 0:
@@ -670,6 +740,9 @@ class TaskEngine:
                 if flags.cancel_requested and not cancel.cancelled:
                     cancel.cancel()
                     logger.info("task_cancel_signalled", task_id=str(task_id), step=step)
+                if flags.pause_requested and not pause_noticed:
+                    pause_noticed = True
+                    logger.info("task_pause_pending", task_id=str(task_id), step=step)
 
     def _give_up(self, task_id: uuid.UUID, cause: Exception | None) -> NoReturn:
         """``cause`` is None only when no renewal failed before H passed (the step began past its margin)."""

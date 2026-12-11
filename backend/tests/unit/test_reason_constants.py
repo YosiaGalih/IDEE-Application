@@ -49,3 +49,5 @@ def test_each_reason_is_defined_once_in_states(name: str, value: str) -> None:
 
 def test_the_reexports_equal_the_states_values() -> None:
     assert control.REASON == engine.CANCEL_REASON == recovery.CANCEL_REASON == states.CANCEL_REASON
+    # A step writes it through the engine (spec §16.6.6 R-D3: the step packages never import states).
+    assert engine.VALIDATION_UNAVAILABLE == states.VALIDATION_UNAVAILABLE

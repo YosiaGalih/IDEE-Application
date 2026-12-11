@@ -256,14 +256,11 @@ async def test_a_black_holed_finish_releases_the_row_lock_before_the_client_give
     original = TaskEngine._locked
 
     async def locked_then_arm(
-        self: TaskEngine,
-        db: AsyncSession,
-        task: uuid.UUID,
-        status: str,
-        *,
-        finishing: tuple[str, str] | None = None,
+        self: TaskEngine, db: AsyncSession, task: uuid.UUID, status: str, **kwargs: Any
     ) -> Task:
-        found = await original(self, db, task, status, finishing=finishing)
+        # Every keyword is passed on (finishing, boundary, next_step): a wrapper that names only some of them
+        # breaks the engine's other calls, and a broken wrapper once hung the whole suite.
+        found = await original(self, db, task, status, **kwargs)
         if flagged:
             hole.arm()
         return found
