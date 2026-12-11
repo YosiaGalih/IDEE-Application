@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from app.models.enums import TASK_STATUSES
-from app.workflow.states import ALLOWED, TERMINAL, TaskStatus
+from app.workflow.states import ALLOWED, FINISHED, TERMINAL, TaskStatus
 
 # Copied edge by edge from the ARCHITECTURE §5.1 diagram, independently of the implementation.
 DIAGRAM: dict[str, set[str]] = {
@@ -18,7 +18,7 @@ DIAGRAM: dict[str, set[str]] = {
     "needs_changes": {"queued", "waiting_approval", "cancelled"},
     "waiting_approval": {"queued", "completed", "rejected", "cancelled", "needs_changes", "failed", "draft"},
     "interrupted": {"queued", "failed", "cancelled"},
-    "failed": {"queued", "cancelled"},
+    "failed": {"queued", "draft", "cancelled"},
     "completed": {"queued"},
     "cancelled": set(),
     "rejected": set(),
@@ -57,3 +57,14 @@ def test_adr_006_and_021_edges_present() -> None:
     ]
     for source, target in adr_edges:
         assert TaskStatus(target) in ALLOWED[TaskStatus(source)], (source, target)
+
+
+def test_adr_076_failed_to_draft() -> None:
+    """Retry of a task that failed while planning goes back to planning (ADR-076)."""
+    assert TaskStatus.DRAFT in ALLOWED[TaskStatus.FAILED]
+
+
+def test_finished_is_unchanged() -> None:
+    """The new failed -> draft edge does not change which statuses end a run."""
+    S = TaskStatus
+    assert {S.COMPLETED, S.FAILED, S.CANCELLED, S.REJECTED} == FINISHED

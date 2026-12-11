@@ -348,13 +348,14 @@ stateDiagram-v2
   interrupted --> failed
   interrupted --> cancelled
   failed --> queued: manual retry
+  failed --> draft: retry planning (ADR-076)
   failed --> cancelled
   completed --> queued: reopen (iterasi baru)
   cancelled --> [*]
   rejected --> [*]
 ```
 
-Implementasi (diperbarui ADR-006 & ADR-021): `workflow/states.py` berisi `TaskStatus` enum, `ALLOWED: dict[TaskStatus, set[TaskStatus]]`, dan `async def transition(db, task, to, *, reason, actor) -> None` yang (1) memvalidasi transisi, (2) update dengan optimistic lock (`tasks.version`), (3) menulis `audit_events`, (4) `emit_task_event("task.status_changed")`. **Tidak ada kode lain yang boleh menulis `tasks.status`.**
+Implementasi (diperbarui ADR-006 & ADR-021): `workflow/states.py` berisi `TaskStatus` enum, `ALLOWED: dict[TaskStatus, set[TaskStatus]]`, dan `async def transition(db, task, to, *, reason, actor) -> None` yang (1) memvalidasi transisi, (2) update dengan optimistic lock (`tasks.version`), (3) menulis `audit_events`, (4) `emit_task_event("task.status_changed")`. **Tidak ada kode lain yang boleh menulis `tasks.status`.** Di UPDATE yang sama (WP-3.2f2), `transition` me-NULL-kan `completed_at` untuk target `queued|draft` (run baru belum selesai; `iteration` hanya naik untuk `completed|needs_changes → queued`) dan mereset `pause_requested` ke `false` untuk target di luar `PAUSABLE` (`{running}`). Jadi flag pause hanya hidup selama task masih bisa berhenti di batas langkah, dan tidak ada penulis yang bisa meninggalkan flag basi untuk run berikutnya.
 
 ### 5.2 Pipeline langkah (checkpointed)
 

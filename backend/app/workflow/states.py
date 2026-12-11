@@ -54,7 +54,7 @@ ALLOWED: dict[TaskStatus, frozenset[TaskStatus]] = {
         {S.QUEUED, S.COMPLETED, S.REJECTED, S.CANCELLED, S.NEEDS_CHANGES, S.FAILED, S.DRAFT}
     ),
     S.INTERRUPTED: frozenset({S.QUEUED, S.FAILED, S.CANCELLED}),
-    S.FAILED: frozenset({S.QUEUED, S.CANCELLED}),
+    S.FAILED: frozenset({S.QUEUED, S.DRAFT, S.CANCELLED}),
     S.COMPLETED: frozenset({S.QUEUED}),
     S.CANCELLED: frozenset(),
     S.REJECTED: frozenset(),
@@ -65,6 +65,20 @@ FINISHED = frozenset({S.COMPLETED, S.FAILED, S.CANCELLED, S.REJECTED})
 # The ``status_reason`` of every ``cancelled`` written for a cancel request: by the API (``request_cancel``),
 # the engine and recovery (spec #105). One definition, because all three read the same flag.
 CANCEL_REASON: Final = "cancel_requested"
+# The ``status_reason`` of the ``interrupted`` a pause request ends in (ADR-031: a pause is ``interrupted``
+# with this reason): written by the engine at a step boundary, by the API for a dead lease, by recovery.
+PAUSE_REASON: Final = "paused_by_user"
+# The ``status_reason`` of every resume edge: ``interrupted -> queued``, ``failed -> queued`` and
+# ``failed -> draft`` (spec WP-3.2 §16.7.5 P12: one reason for the three).
+RESUME_REASON: Final = "resumed_by_user"
+# The ``status_reason`` of the ``interrupted`` a run stops in after ``implement`` while validation (S5) does
+# not exist yet (written by the step through the engine's re-export, 3.2e); resume refuses it with a 409.
+VALIDATION_UNAVAILABLE: Final = "validation_unavailable"
+# Where a pause request may be accepted, and where ``pause_requested`` may stay set (P3). WP-4.1 adds
+# ``validating``.
+PAUSABLE: Final = frozenset({S.RUNNING})
+# Where a resume (``interrupted``) or a retry (``failed``) may start.
+RESUMABLE: Final = frozenset({S.INTERRUPTED, S.FAILED})
 # Remediation and reopen start a new iteration (DATA_MODEL tasks.iteration).
 _NEW_ITERATION_FROM = frozenset({S.COMPLETED, S.NEEDS_CHANGES})
 
@@ -111,6 +125,17 @@ def _check_not_expired(task: Task) -> None:
         raise ValueError("task object is expired (e.g. after a rollback); reload it before transitioning")
 
 
+def invalid_transition(source: TaskStatus, target: TaskStatus) -> AppError:
+    """The 409 for an edge outside ``ALLOWED``: what ``transition`` raises, and what a control writer raises
+    when it refuses before calling it."""
+    return AppError(
+        "INVALID_TRANSITION",
+        f"A task cannot move from {source.value} to {target.value}",
+        http_status=409,
+        details=[{"from": source.value, "to": target.value}],
+    )
+
+
 async def transition(
     db: AsyncSession,
     task: Task,
@@ -128,12 +153,7 @@ async def transition(
     source = TaskStatus(task.status)
     target = TaskStatus(to)
     if target not in ALLOWED[source]:
-        raise AppError(
-            "INVALID_TRANSITION",
-            f"A task cannot move from {source.value} to {target.value}",
-            http_status=409,
-            details=[{"from": source.value, "to": target.value}],
-        )
+        raise invalid_transition(source, target)
     _check_inputs(db, task, actor)
     safe_reason = audit.redactor.redact(reason) if reason else None
 
@@ -151,10 +171,16 @@ async def transition(
         values["completed_at"] = (
             func.coalesce(Task.completed_at, func.now()) if source in FINISHED else func.now()
         )
-    if target is S.QUEUED:
+    if target in (S.QUEUED, S.DRAFT):
+        # A retry, resume, remediation or reopen starts a run that has not finished (#106, ADR-076).
         values["completed_at"] = None
-        if source in _NEW_ITERATION_FROM:
+        if target is S.QUEUED and source in _NEW_ITERATION_FROM:
             values["iteration"] = Task.iteration + 1
+    if target not in PAUSABLE:
+        # P3: a pause request lives only while the task can still stop at a step boundary. Any other target
+        # (the pause itself, a cancel, a failure, an approval wait) ends it, so a later run never pauses
+        # unasked. The one place that closes it for every writer, now and later.
+        values["pause_requested"] = False
 
     change = {"from": source.value, "to": target.value, "reason": safe_reason}
     # One savepoint: if the audit row or the event cannot be written, the status change is undone with them.
@@ -174,6 +200,7 @@ async def transition(
                     Task.started_at,
                     Task.completed_at,
                     Task.updated_at,
+                    Task.pause_requested,
                 )
                 .execution_options(synchronize_session=False)
             )

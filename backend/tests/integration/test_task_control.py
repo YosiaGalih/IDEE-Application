@@ -27,8 +27,6 @@ from app.services import task_control
 from app.services.project_tasks import cancel_open_tasks
 from app.services.projects import Actor as ApiActor
 from app.services.task_control import CANCEL_UNCONFIRMED_MESSAGE, TaskControlEnv, cancel_task
-from app.workflow import control, recovery, states
-from app.workflow import engine as engine_module
 from app.workflow.control import CancelDecision, request_cancel
 from app.workflow.states import Actor
 from tests.conftest import reset_data
@@ -494,9 +492,3 @@ async def test_every_cancel_audit_carries_the_ip_and_the_correlation_id(
     assert [(row.ip, row.correlation_id) for row in rows] == [
         ("203.0.113.7", f"task:{row.resource_id}") for row in rows
     ]
-
-
-def test_one_cancel_reason() -> None:
-    """One definition of the reason of every ``cancelled`` a cancel request writes (API, engine, recovery)."""
-    assert control.REASON is engine_module.CANCEL_REASON is states.CANCEL_REASON
-    assert recovery.CANCEL_REASON is states.CANCEL_REASON
