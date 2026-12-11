@@ -18,3 +18,14 @@ c5f0382370d519f7a1032e5a17e6de5fa63791a0:backend/tests/security/test_hostile_out
 # False positive (WP-3.1d2b): generic-api-key matched the symbol name "add_key" followed by `symbol_kind=` in an
 # index-row fixture; there is no secret. The fixture now names the symbol "add_hidden".
 6079ff60d2fb6de74b67322ea67031858b758636:backend/tests/integration/test_builtin_symbols.py:generic-api-key:110
+# Synthetic secrets committed without an inline allow comment and reported only by the nightly full-history scan
+# (PR #31/#33 history, HANDOFF "fingerprint gitleaks riwayat"): base64 "user:pass", "V" placeholders, jwt.io's
+# public example token and a fake RSA/PGP block. None is a real credential.
+45c2ec7010fe848983a39404f957b6602f9faa02:backend/tests/unit/test_redaction.py:curl-auth-header:927
+ad6303b2f4fea6df201a6546762a42595c2f475f:docs/superpowers/plans/2026-11-14-wp-3.1f2c-redaction-hardening.md:private-key:154
+a2f82c62c3a06241183f800d7cac975b182a6a29:backend/tests/unit/test_redaction.py:private-key:865
+a2f82c62c3a06241183f800d7cac975b182a6a29:backend/tests/unit/test_redaction.py:private-key:873
+b35c3c79b02bc819462f828f943c5270328f507e:backend/tests/security/test_delta_redaction.py:private-key:31
+50610b5daed7b15a1164c605f344ae1f326d633f:backend/tests/unit/test_redaction.py:jwt:968
+# False positive (WP-3.2f1 plan, a branch outside main): generic-api-key matched a test name in the plan text.
+4e469ce5d3ee88fe153c967ba6efae5146a0c7c7:docs/superpowers/plans/2026-11-24-wp-3.2f1-cancel.md:generic-api-key:241
