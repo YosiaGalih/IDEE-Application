@@ -15,6 +15,9 @@ COPY requirements.txt /tmp/requirements.txt
 # apt and libapt-pkg7.0 are upgraded to the archive's current revision: the base digest carries apt 3.0.3
 # (CVE-2026-109518, fixed in 3.0.4). Not pinned (DL3008), as for git: the archive serves only the latest.
 # zlib1g likewise: the base carries 1:1.3.dfsg+really1.3.1-1+b1 (CVE-2026-76844, CVE-2026-85091, fixed in +deb13u1).
+# libc6/libc-bin, libssl3t64/openssl/openssl-provider-legacy and libzstd1 likewise (Trivy, 11 Dec 2026): the base
+# carries glibc 2.41-12+deb13u4, OpenSSL 3.5.7-1~deb13u3 and zstd 1.5.7+dfsg-1; fixed in +deb13u6,
+# 3.5.10-1~deb13u1 and +deb13u1.
 # extra_ca (optional build secret): CA bundle for a TLS-intercepting build proxy. Never stored in a layer.
 # hadolint ignore=DL3008
 RUN --mount=type=secret,id=extra_ca,required=false \
@@ -23,6 +26,7 @@ RUN --mount=type=secret,id=extra_ca,required=false \
     && rm /tmp/requirements.txt \
     && apt-get update \
     && apt-get install -y --no-install-recommends apt libapt-pkg7.0 zlib1g \
+        libc6 libc-bin libssl3t64 openssl openssl-provider-legacy libzstd1 \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 sandbox \
     && useradd --uid 10001 --gid 10001 --home-dir /home/sandbox --no-create-home --shell /usr/sbin/nologin sandbox \

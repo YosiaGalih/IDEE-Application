@@ -30,10 +30,19 @@ FROM ${NGINX_REPO}@sha256:f5116ed4606f3eb015dd4a8e28cb9b351476dc0ad4bc6e9f93b19c
 # We build this stage ourselves, so we fix them here instead of excepting them: curl is not used (the
 # healthcheck runs busybox wget), and brotli-libs (needed by freetype), libexpat, zlib, musl and libxslt move to the
 # fixed release.
+# Trivy, 11 Dec 2026: the base also carries nginx 1.30.6-r1 (CVE-2026-113425, -121810, -123007, -123633, -118899,
+# -123634; fixed in 1.30.7), busybox 1.37.0-r31, OpenSSL 3.5.9-r0 and libxml2 2.13.9-r2. nginx-unprivileged has no
+# 1.30.7 image yet, so nginx moves to 1.30.7 from nginx.org's own Alpine repository, the one the base installed it
+# from (its signing key is already in /etc/apk/keys). The base's optional nginx modules (geoip, image-filter, njs,
+# xslt) pin the old nginx and are not loaded by our config (no load_module), so they are removed first.
 USER root
-RUN apk add --no-cache 'brotli-libs>=1.2.1-r0' 'libexpat>=2.10.0-r0' 'zlib>=1.3.2-r1' \
+RUN apk del --no-cache curl nginx-module-geoip nginx-module-image-filter nginx-module-njs nginx-module-xslt \
+    && apk add --no-cache 'brotli-libs>=1.2.1-r0' 'libexpat>=2.10.0-r0' 'zlib>=1.3.2-r1' \
         'musl>=1.2.6-r3' 'musl-utils>=1.2.6-r3' 'libxslt>=1.1.43-r4' \
-    && apk del --no-cache curl
+        'busybox>=1.37.0-r32' 'busybox-binsh>=1.37.0-r32' 'ssl_client>=1.37.0-r32' \
+        'libcrypto3>=3.5.9-r2' 'libssl3>=3.5.9-r2' 'libxml2>=2.13.9-r5' \
+    && apk add --no-cache --repository https://nginx.org/packages/alpine/v3.24/main 'nginx>=1.30.7' \
+    && nginx -v
 USER 101:101
 COPY frontend/nginx/default.conf /etc/nginx/conf.d/default.conf
 COPY --from=build /src/dist /usr/share/nginx/html

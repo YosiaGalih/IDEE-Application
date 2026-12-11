@@ -258,7 +258,7 @@ services:
 
   postgres:
     <<: *hardened
-    image: postgres:16.16-alpine@sha256:0adbf25a9e96d38823bb813f3ac0ed41fadb665c88f1df7fe6dbfb060cbdc106
+    image: postgres:16.16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
     user: "70:70"
     environment:
       POSTGRES_USER: kodekantor
