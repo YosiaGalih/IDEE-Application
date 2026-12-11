@@ -393,7 +393,12 @@ class TaskEngine:
 
     @staticmethod
     def _log_limit(task_id: uuid.UUID, step: str | None, *, cancelled: bool) -> None:
-        """The delivery limit ended the task's run (M1): ids, step and a flag only, never the owner."""
+        """The delivery limit ended the task's run (M1): ids, step and a flag only, never the owner.
+
+        Logged before the next ``_locked`` reads the cancel and pause flags, so it can precede a ``paused`` or
+        ``cancelled`` outcome (``task_paused`` or the cancel follows): the limit stopped the run, a flag
+        decided the status.
+        """
         logger.warning("task_delivery_limit", task_id=str(task_id), step=step, cancelled=cancelled)
 
     @staticmethod

@@ -122,25 +122,35 @@ async def test_drop_completed_steps_on_an_empty_checkpoint(engine: AsyncEngine, 
     assert await checkpoint_of(engine, task_id) == {"completed_steps": []}
 
 
+# The keys around ``dispatch`` that a stamp must leave as they are (ledger T2): other writers own them.
+OTHER_KEYS = {"user_set": ["title"], "completed_steps": ["intake"], "plan": {"steps": []}}
+
+
 async def test_stamp_dispatch_uses_the_db_clock(engine: AsyncEngine, make_task) -> None:  # type: ignore[no-untyped-def]
+    """Only ``dispatch.at`` changes: ``count``, ``planning_attempts`` and the other keys stay."""
     task_id = await make_task(
-        {"dispatch": {"at": "2000-01-01T00:00:00+00:00", "count": 2, "planning_attempts": 3}}
+        {**OTHER_KEYS, "dispatch": {"at": "2000-01-01T00:00:00+00:00", "count": 2, "planning_attempts": 3}}
     )
     before = await db_clock(engine)
     await stamp(engine, task_id, reset_planning=False)
     after = await db_clock(engine)
-    dispatch = (await checkpoint_of(engine, task_id))["dispatch"]
+    checkpoint = await checkpoint_of(engine, task_id)
+    dispatch = checkpoint.pop("dispatch")
     assert before <= datetime.fromisoformat(dispatch["at"]) <= after
     assert (dispatch["count"], dispatch["planning_attempts"]) == (2, 3)
+    assert checkpoint == OTHER_KEYS
 
 
 async def test_stamp_dispatch_resets_planning_attempts(engine: AsyncEngine, make_task) -> None:  # type: ignore[no-untyped-def]
+    """The reset zeroes ``planning_attempts`` only: ``count`` and the other keys stay."""
     task_id = await make_task(
-        {"dispatch": {"at": "2000-01-01T00:00:00+00:00", "count": 2, "planning_attempts": 3}}
+        {**OTHER_KEYS, "dispatch": {"at": "2000-01-01T00:00:00+00:00", "count": 2, "planning_attempts": 3}}
     )
     await stamp(engine, task_id, reset_planning=True)
-    dispatch = (await checkpoint_of(engine, task_id))["dispatch"]
+    checkpoint = await checkpoint_of(engine, task_id)
+    dispatch = checkpoint.pop("dispatch")
     assert (dispatch["planning_attempts"], dispatch["count"]) == (0, 2)
+    assert checkpoint == OTHER_KEYS
 
 
 async def test_stamp_dispatch_creates_a_missing_dispatch(engine: AsyncEngine, make_task) -> None:  # type: ignore[no-untyped-def]

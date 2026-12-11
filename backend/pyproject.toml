@@ -169,7 +169,8 @@ source_modules = ["app.services.agent_step", "app.services.steps.**"]
 forbidden_modules = ["app.services.project_tasks", "app.services.tool_r3", "app.workflow.recovery",
                      "app.workflow.control", "app.services.task_control"]
 # Strict: indirect imports count too. app.services.run_recovery imports app.workflow.recovery.
-# app.workflow.control (request_cancel) and app.services.task_control write cancelled from the API (3.2f1).
+# app.workflow.control and app.services.task_control write cancelled, interrupted (pause), queued/draft
+# (resume, retry) from the API (3.2f1, 3.2f2).
 
 [[tool.importlinter.contracts]]
 name = "Steps take TaskStatus and LeaseLost from the engine, never from states or lease (AG-13 3.2c2c1)"

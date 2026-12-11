@@ -61,7 +61,16 @@ REPLAN_DROPPED_KEYS: Final = ("plan", "plan_approved", "clarification_questions"
 _LOCK_NOT_AVAILABLE: Final = "55P03"  # lock_not_available: the row stayed locked past lock_timeout
 _RUNNING = frozenset({TaskStatus.RUNNING.value, TaskStatus.VALIDATING.value})
 _STATUS_CHANGED: Final = "task.status_changed"  # read only: the event ``transition`` writes
-_STATUS_VALUES: Final = frozenset(status.value for status in TaskStatus)
+
+
+def _predecessors(target: TaskStatus) -> frozenset[str]:
+    """The statuses with an ``ALLOWED`` edge into ``target``."""
+    return frozenset(source.value for source, targets in ALLOWED.items() if target in targets)
+
+
+# R-RB1: the phases a retry route can name. A status outside them cannot have produced the history.
+_BEFORE_FAILED: Final = _predecessors(TaskStatus.FAILED)
+_BEFORE_APPROVAL: Final = _predecessors(TaskStatus.WAITING_APPROVAL)
 
 # What ``request_pause`` did: set the flag for the live engine, wrote ``interrupted`` itself, or nothing.
 PauseOutcome = Literal["flagged", "paused", "noop"]
@@ -244,8 +253,11 @@ async def request_pause(
 
     ``"noop"`` for a task already paused (P9), ``"flagged"`` under a live lease (the engine stops at its next
     step boundary), ``"paused"`` when no live lease holds the run and this call wrote ``interrupted`` itself
-    (P2). Raises ``INVALID_TRANSITION`` (409) outside ``PAUSABLE``, ``CONFLICT`` ``cancel_requested`` (409)
-    when a cancel was asked for (P8), ``_busy()`` and ``LookupError`` as ``_lock`` does.
+    (P2) and logged ``task_paused`` with the lease it found. Raises ``INVALID_TRANSITION`` (409) outside
+    ``PAUSABLE``, ``CONFLICT`` ``cancel_requested`` (409) when a cancel was asked for (P8), ``_busy()`` and
+    ``LookupError`` as ``_lock`` does. The loaded task is partly stale afterwards (Core UPDATEs): its
+    ``pause_requested`` after ``"flagged"``, its ``lease_owner`` and ``lease_expires_at`` after ``"paused"``;
+    re-select it.
     """
     task, live = await _lock(session, task_id)
     source = TaskStatus(task.status)
@@ -262,20 +274,35 @@ async def request_pause(
         if not already:
             await flag_pause_requested(session, task_id)
         return "flagged"
+    # Read before clear_lease empties it: the trail of a dead holder, as recovery's task_recovered keeps.
+    expired = task.lease_expires_at
     await transition(session, task, TaskStatus.INTERRUPTED, reason=PAUSE_REASON, actor=actor, audit=audit)
     await clear_lease(session, task_id)  # R-G5: as recovery does; the dead holder never renews again
+    logger.info(
+        "task_paused",
+        task_id=str(task_id),
+        actor=actor.type,
+        lease_expired_at=None if expired is None else expired.isoformat(),
+    )
     return "paused"
 
 
 def _completed_steps(task: Task) -> list[str]:
-    """``checkpoint.completed_steps``: ``[]`` when the key is missing; a 409 when it is not a list of str.
+    """``checkpoint.completed_steps``: ``[]`` when the key is missing; a 409 for an unreadable checkpoint.
 
     A value that is present but malformed (an object, a string, ``null``, a non-str item), or a checkpoint
     that is not an object, is refused before any write (R-W2, I-8): the run cannot tell which steps are done.
+    So is a ``dispatch`` that is present but not an object: ``stamp_dispatch`` would make it an array the
+    sweep never finds, and a ``deferred`` resume would never run.
     """
     checkpoint: Any = task.checkpoint
     steps = checkpoint.get("completed_steps", []) if isinstance(checkpoint, dict) else None
-    if not isinstance(steps, list) or not all(isinstance(step, str) for step in steps):
+    dispatch = checkpoint.get("dispatch", {}) if isinstance(checkpoint, dict) else None
+    if (
+        not isinstance(steps, list)
+        or not all(isinstance(step, str) for step in steps)
+        or not isinstance(dispatch, dict)
+    ):
         logger.error("resume_checkpoint_invalid", task_id=str(task.id))
         raise _conflict("checkpoint_invalid", "The task's checkpoint is not readable; it cannot be resumed")
     return steps
@@ -284,10 +311,12 @@ def _completed_steps(task: Task) -> list[str]:
 async def retry_target(session: AsyncSession, task: Task) -> TaskStatus:
     """Where a ``failed`` task restarts (P4, N78): ``draft`` when it failed while planning, else ``queued``.
 
-    Read from the two newest ``task.status_changed`` events (other event types never count). A failure out of
-    an approval wait looks one event further back, to the phase that asked for the approval. Any ambiguity
-    fails closed (F12): 409 ``retry_route_unknown`` with an error log naming the cause. The checkpoint's
-    ``plan_approved`` is not read yet (P5).
+    Read from the two newest ``task.status_changed`` events of this task (other event types never count). A
+    failure out of an approval wait looks one event further back, to the phase that asked for the approval.
+    Any ambiguity fails closed (F12): 409 ``retry_route_unknown`` with an error log naming the cause. A phase
+    that ``ALLOWED`` gives no edge into the status the history says came next (``failed``, or
+    ``waiting_approval`` on the approval route) is ``phase_invalid`` too (R-RB1): only a forged history
+    holds one. The checkpoint's ``plan_approved`` is not read yet (P5).
     """
     rows = (
         await session.scalars(
@@ -301,13 +330,15 @@ async def retry_target(session: AsyncSession, task: Task) -> TaskStatus:
     newest, before = (payload if isinstance(payload, dict) else {} for payload in payloads[:2])
     cause: str | None = None
     phase: Any = newest.get("from")
+    predecessors = _BEFORE_FAILED
     if newest.get("to") != TaskStatus.FAILED.value:
         cause = "last_not_failed"
     elif phase == TaskStatus.WAITING_APPROVAL.value:
         if before.get("to") != TaskStatus.WAITING_APPROVAL.value:
             cause = "approval_entry_missing"
-        phase = before.get("from")
-    if cause is None and (not isinstance(phase, str) or phase not in _STATUS_VALUES):
+        phase, predecessors = before.get("from"), _BEFORE_APPROVAL
+    # Not a status, or a status with no edge into the next event's status (R-RB1: an impossible predecessor).
+    if cause is None and (not isinstance(phase, str) or phase not in predecessors):
         cause = "phase_invalid"
     if cause is not None:
         logger.error("retry_route_unknown", task_id=str(task.id), cause=cause)

@@ -15,7 +15,8 @@ A static scan of every module of ``app/``. ``findings(source, module)`` lists wh
   ``task.status_changed``, or the name of a parameter of the nearest enclosing function, annotated
   ``Literal[...]`` (``typing`` or ``typing_extensions``, by name or attribute) with string constants only,
   none of them ``task.status_changed``, and never rebound in that function. Pyright checks the callers of
-  such a wrapper (``ToolGateway._event``). Anything else is a finding: a variable, an f-string, a
+  such a wrapper (``ToolGateway._event``), but not a value ``cast`` into the ``Literal`` or typed ``Any``
+  (accepted limits below). Anything else is a finding: a variable, an f-string, a
   concatenation, ``*args`` or ``**kwargs`` anywhere in the call, a missing type. ``task.status_changed`` is
   allowed as the type argument only in ``workflow/states.py``, inside the module-level ``def transition``.
   Ruling F6: only the type argument of an emit is restricted; a reader or filter of ``task.status_changed``
@@ -27,9 +28,28 @@ A static scan of every module of ``app/``. ``findings(source, module)`` lists wh
   ``<TaskEvent>.__table__.insert/update/delete()``, and ``bulk_insert_mappings``/``bulk_update_mappings`` of
   ``TaskEvent``, outside ``core/events.py``.
 
-Accepted limits: raw SQL on ``task_events`` (also ``table("task_events")`` or a ``metadata.tables`` lookup),
-closed in the database by the append-only trigger owed in 3.2g; a lookup whose name is computed at run time
-(``getattr`` with a computed name, ``operator.attrgetter``, ``vars()`` or ``__dict__``); ``importlib``.
+Accepted limits. The guard is a tripwire for the common forms, not a proof; these pass it unflagged (AG-13's
+PoC in the 3.2f2 final review, m-2, ran the ``text(INSERT)``, ``cast``, ``__new__``, ORM attribute write and
+``type(existing)`` forms):
+
+- raw SQL on ``task_events``: ``session.execute(text("INSERT ..."))``, ``table("task_events")``, a
+  ``metadata.tables`` lookup;
+- a lookup whose name is computed at run time (``getattr`` with a computed name, ``operator.attrgetter``,
+  ``vars()`` or ``__dict__``) or that is not ``getattr`` (``inspect.getattr_static``,
+  ``object.__getattribute__``); ``importlib``;
+- ``TaskEvent`` or its table passed on instead of called: ``functools.partial(TaskEvent, ...)``, a loop
+  variable bound to it (``for model in (TaskEvent,): delete(model)``);
+- a ``task.status_changed`` message published on the bus (``bus.publish``) with no row behind it;
+- a value ``cast`` into the ``Literal`` of a wrapper (``cast(Literal['task.log'], 'task.status_changed')``):
+  pyright accepts the cast, so the wrapper's callers are not checked against it;
+- ``TaskEvent.__new__(TaskEvent)`` and then ``session.add``;
+- an ORM attribute write on a loaded event (``event.type = ...``, ``event.payload = ...``), flushed as an
+  UPDATE;
+- the mapper class reached through an instance: ``type(existing)(...)``.
+
+Only server code can use these forms: no tool, LLM or user path writes ``task_events``. The real control is
+code review and the append-only trigger on ``task_events`` owed in 3.2g (R-W4), whose deadline holds: since
+3.2f2 the status history decides the retry route.
 """
 
 from __future__ import annotations
@@ -594,10 +614,22 @@ def test_the_guard_passes(source: str, module: str) -> None:
     assert findings(source, module) == []
 
 
+def _line_of(path: Path, needle: str) -> int:
+    """The number of the one line of ``path`` that holds ``needle``."""
+    (line,) = [n for n, text in enumerate(path.read_text().splitlines(), start=1) if needle in text]
+    return line
+
+
 def test_the_guard_reads_the_real_writers() -> None:
-    """Not vacuous: the real status emit and the real row write are findings anywhere else."""
-    assert findings((APP / STATES).read_text(), "workflow/elsewhere.py")
-    assert findings((APP / EVENTS).read_text(), "services/elsewhere.py")
+    """Not vacuous: anywhere else, the real status emit and the real row write are exactly the findings."""
+    emit = _line_of(APP / STATES, f"await {EMITTER}(")
+    row = _line_of(APP / EVENTS, f"{MODEL}(task_id=")
+    assert findings((APP / STATES).read_text(), "workflow/elsewhere.py") == [
+        f"workflow/elsewhere.py:{emit}: task.status_changed emitted outside workflow.states.transition"
+    ]
+    assert findings((APP / EVENTS).read_text(), "services/elsewhere.py") == [
+        f"services/elsewhere.py:{row}: TaskEvent constructed outside core/events.py"
+    ]
 
 
 def test_app_is_clean() -> None:

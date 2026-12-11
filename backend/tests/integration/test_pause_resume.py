@@ -336,7 +336,12 @@ async def test_a_resumed_budget_failure_fails_honestly_again(
     two_steps: None,
 ) -> None:
     """F13 / R-G3: a retry of ``failed budget_exceeded`` is accepted, and the engine does not pretend it
-    worked: the step that hits the budget again ends the task ``failed budget_exceeded`` again."""
+    worked: the step that hits the budget again ends the task ``failed budget_exceeded`` again.
+
+    The budget failure is a scripted step (``StepResult.fail("budget_exceeded")``), not ``BudgetGuard``: this
+    proves the retry neither skips the failed step nor keeps the old error, not the guard itself, which
+    ``test_budget.py`` covers.
+    """
     task_id = await one_task(owner)
     await place(engine, task_id, "queued")
 

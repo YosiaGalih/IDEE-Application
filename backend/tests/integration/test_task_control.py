@@ -419,6 +419,46 @@ async def test_a_flagged_task_whose_lease_died_is_paused_now(engine: AsyncEngine
     assert (event.ip, event.correlation_id, event.metadata_) == (IP, f"task:{task_id}", {})
 
 
+@pytest.mark.parametrize("lease", ["-5 seconds", None], ids=["dead", "none"])
+async def test_a_direct_pause_logs_the_lease_it_found(
+    engine: AsyncEngine, make_task: Any, lease: str | None
+) -> None:
+    """Silent M2: the direct pause empties the lease (R-G5), so its log keeps when the dead holder's lease ran
+    out. Ids, a code and a timestamp only; the audit metadata stays ``{}`` (R-W1)."""
+    task_id = await make_task("running", lease)
+    expired = (await snapshot(engine, task_id))["lease_expires_at"]
+    with capture_logs() as logs:
+        assert await pause(engine, task_id) == "paused"
+    own = [log for log in logs if log["event"] == "task_paused"]
+    assert own == [
+        {
+            "event": "task_paused",
+            "log_level": "info",
+            "task_id": str(task_id),
+            "actor": "user",
+            "lease_expired_at": None if expired is None else expired.isoformat(),
+        }
+    ]
+    assert (expired is None) == (lease is None)
+    (event,) = await audits(engine, task_id, "task.pause_requested")
+    assert event.metadata_ == {}
+
+
+@pytest.mark.parametrize(
+    ("status", "lease", "reason"),
+    [("running", "60 seconds", None), ("interrupted", None, "paused_by_user")],
+    ids=["flagged", "noop"],
+)
+async def test_only_a_direct_pause_logs_task_paused(
+    engine: AsyncEngine, make_task: Any, status: str, lease: str | None, reason: str | None
+) -> None:
+    """Under a live lease the engine logs ``task_paused`` when it stops; a no-op logs nothing."""
+    task_id = await make_task(status, lease, status_reason=reason)
+    with capture_logs() as logs:
+        await pause(engine, task_id)
+    assert [log for log in logs if log["event"] == "task_paused"] == []
+
+
 async def test_pausing_a_paused_task_is_a_noop(engine: AsyncEngine, make_task: Any) -> None:
     task_id = await make_task("interrupted", status_reason="paused_by_user")
     before = await snapshot(engine, task_id)
@@ -559,12 +599,28 @@ async def test_a_malformed_completed_steps_is_409_checkpoint_invalid(
     engine: AsyncEngine, make_task: Any, source: str, value: Any
 ) -> None:
     """R-W2, I-8: refused before any write, from either source (the retry route is never read)."""
+    await checkpoint_refused(engine, make_task, source, {"completed_steps": value})
+
+
+@pytest.mark.parametrize("source", ["interrupted", "failed"])
+@pytest.mark.parametrize("value", [None, "x", [1], 5], ids=["null", "string", "array", "number"])
+async def test_a_dispatch_that_is_not_an_object_is_409_checkpoint_invalid(
+    engine: AsyncEngine, make_task: Any, source: str, value: Any
+) -> None:
+    """Silent M1: ``stamp_dispatch`` would turn it into an array the sweep never finds, so a ``deferred``
+    resume would never run; it is refused before any write instead, from either source."""
+    await checkpoint_refused(engine, make_task, source, {"completed_steps": PLANNED_STEPS, "dispatch": value})
+
+
+async def checkpoint_refused(
+    engine: AsyncEngine, make_task: Any, source: str, checkpoint: dict[str, Any]
+) -> None:
+    """A resume (``interrupted``) or a retry (``failed`` from ``draft``) of a task with ``checkpoint`` is 409
+    ``checkpoint_invalid``, logged once, and writes nothing."""
     if source == "interrupted":
-        task_id = await make_task(
-            "interrupted", status_reason="lease_expired", checkpoint={"completed_steps": value}
-        )
+        task_id = await make_task("interrupted", status_reason="lease_expired", checkpoint=checkpoint)
     else:
-        task_id = await make_task("draft", checkpoint={"completed_steps": value})
+        task_id = await make_task("draft", checkpoint=checkpoint)
         await fail(engine, task_id, "planning_failed")  # history from draft: the retry would replan
     before = await snapshot(engine, task_id)
     with capture_logs() as logs:
@@ -647,7 +703,7 @@ async def test_retry_of_a_failed_execution_keeps_the_steps(engine: AsyncEngine, 
 
 
 @pytest.mark.parametrize(("phase", "expected"), [("draft", TaskStatus.DRAFT), ("running", TaskStatus.QUEUED)])
-async def test_retry_after_a_rejected_planning_approval_replans(
+async def test_retry_after_an_approval_failure_uses_the_phase_before_the_wait(
     engine: AsyncEngine, make_task: Any, phase: str, expected: TaskStatus
 ) -> None:
     """N78, I-1: the route skips the approval wait to the phase before it; other events never count."""
@@ -707,6 +763,12 @@ async def test_an_unknown_retry_route_is_409(
     engine: AsyncEngine, make_task: Any, cause: str, history: list[Any]
 ) -> None:
     """F12: any ambiguity in the two newest status events fails closed, before any write."""
+    await route_unknown(engine, make_task, history, cause)
+
+
+async def route_unknown(engine: AsyncEngine, make_task: Any, history: list[Any], cause: str) -> None:
+    """The retry of a ``failed`` task with ``history`` is 409 ``retry_route_unknown``, logged with ``cause``,
+    and writes nothing."""
     task_id = await make_task("failed", error_code="step_failed")
     await plant(engine, task_id, history)
     before = await snapshot(engine, task_id)
@@ -717,6 +779,122 @@ async def test_an_unknown_retry_route_is_409(
     own = [log for log in logs if log["event"] == "retry_route_unknown"]
     assert own == [
         {"event": "retry_route_unknown", "log_level": "error", "task_id": str(task_id), "cause": cause}
+    ]
+
+
+# R-RB1: statuses with no ALLOWED edge to ``failed`` (needs_changes too: it has none either).
+NOT_BEFORE_FAILED = [
+    "needs_clarification",
+    "planned",
+    "queued",
+    "needs_changes",
+    "completed",
+    "failed",
+    "cancelled",
+    "rejected",
+]
+
+
+@pytest.mark.parametrize("phase", NOT_BEFORE_FAILED)
+async def test_an_impossible_predecessor_of_failed_is_409(
+    engine: AsyncEngine, make_task: Any, phase: str
+) -> None:
+    """R-RB1: only a forged history says ``<phase> -> failed``; the retry fails closed (``phase_invalid``)
+    instead of routing to ``queued`` past planning and its approval."""
+    await route_unknown(engine, make_task, [{"from": phase, "to": "failed"}], "phase_invalid")
+
+
+@pytest.mark.parametrize("phase", ["queued", "interrupted"])
+async def test_an_impossible_predecessor_of_the_approval_wait_is_409(
+    engine: AsyncEngine, make_task: Any, phase: str
+) -> None:
+    """R-RB1: ``<phase> -> waiting_approval`` has no ALLOWED edge (``interrupted`` may fail, but never waits
+    for an approval), so the approval route fails closed too."""
+    history = [{"from": phase, "to": "waiting_approval"}, {"from": "waiting_approval", "to": "failed"}]
+    await route_unknown(engine, make_task, history, "phase_invalid")
+
+
+@pytest.mark.parametrize(
+    ("history", "expected"),
+    [
+        ([{"from": "draft", "to": "failed"}], TaskStatus.DRAFT),
+        ([{"from": "running", "to": "failed"}], TaskStatus.QUEUED),
+        ([{"from": "validating", "to": "failed"}], TaskStatus.QUEUED),
+        ([{"from": "interrupted", "to": "failed"}], TaskStatus.QUEUED),
+        (
+            [{"from": "draft", "to": "waiting_approval"}, {"from": "waiting_approval", "to": "failed"}],
+            TaskStatus.DRAFT,
+        ),
+        (
+            [{"from": "running", "to": "waiting_approval"}, {"from": "waiting_approval", "to": "failed"}],
+            TaskStatus.QUEUED,
+        ),
+        (
+            [{"from": "validating", "to": "waiting_approval"}, {"from": "waiting_approval", "to": "failed"}],
+            TaskStatus.QUEUED,
+        ),
+        (
+            [
+                {"from": "needs_changes", "to": "waiting_approval"},
+                {"from": "waiting_approval", "to": "failed"},
+            ],
+            TaskStatus.QUEUED,
+        ),
+    ],
+    ids=[
+        "draft",
+        "running",
+        "validating",
+        "interrupted",
+        "approval_from_draft",
+        "approval_from_running",
+        "approval_from_validating",
+        "approval_from_needs_changes",
+    ],
+)
+async def test_every_possible_predecessor_routes_the_retry(
+    engine: AsyncEngine, make_task: Any, history: list[Any], expected: TaskStatus
+) -> None:
+    """R-RB1 keeps every real route: each ALLOWED predecessor of ``failed`` (direct) or of
+    ``waiting_approval`` (approval route) still restarts the task."""
+    task_id = await make_task("failed", error_code="step_failed")
+    await plant(engine, task_id, history)
+    assert await resume(engine, task_id) == ResumeDecision(TaskStatus.FAILED, expected)
+
+
+async def test_the_retry_route_reads_only_the_task_s_own_events(engine: AsyncEngine, make_task: Any) -> None:
+    """N78, AG-13 I-2: another task's newer ``running -> failed`` never routes this task's retry.
+
+    ``seq`` is per task, so the other task's status events get higher numbers than this one's single event:
+    without the ``task_id`` filter the two newest events overall are the other task's.
+    """
+    planning = await make_task("draft")
+    await fail(engine, planning, "planning_failed")  # seq 1: draft -> failed
+    execution = await make_task("running", checkpoint={"completed_steps": PLANNED_STEPS})
+    await plant(engine, execution, [{"from": "planned", "to": "queued"}, {"from": "queued", "to": "running"}])
+    await fail(engine, execution, "step_failed")  # seq 3: running -> failed
+    assert await resume(engine, planning) == ResumeDecision(TaskStatus.FAILED, TaskStatus.DRAFT)
+    assert await resume(engine, execution) == ResumeDecision(TaskStatus.FAILED, TaskStatus.QUEUED)
+
+
+async def test_another_task_s_failure_never_routes_a_retry(engine: AsyncEngine, make_task: Any) -> None:
+    """AG-13 I-2: a task with no status event of its own fails closed, whatever another task's events say."""
+    task_id = await make_task("failed", error_code="step_failed")  # placed: no status event of its own
+    other = await make_task("running")
+    await fail(engine, other, "step_failed")
+    before = await snapshot(engine, task_id)
+    with capture_logs() as logs:
+        error = await refused(resume(engine, task_id))
+    assert (error.code, error.details) == ("CONFLICT", [{"reason": "retry_route_unknown"}])
+    assert await snapshot(engine, task_id) == before
+    own = [log for log in logs if log["event"] == "retry_route_unknown"]
+    assert own == [
+        {
+            "event": "retry_route_unknown",
+            "log_level": "error",
+            "task_id": str(task_id),
+            "cause": "last_not_failed",
+        }
     ]
 
 
@@ -1117,6 +1295,30 @@ async def test_pause_task_reader_is_forbidden(engine: AsyncEngine, make_task: An
     assert (await snapshot(engine, task_id))["pause_requested"] is False
 
 
+@pytest.mark.parametrize(
+    ("status", "lease", "reason", "outcome"),
+    [
+        ("running", "60 seconds", None, "flagged"),
+        ("running", "-5 seconds", None, "paused"),
+        ("interrupted", None, "paused_by_user", "noop"),
+    ],
+    ids=["flagged", "paused", "noop"],
+)
+async def test_pause_task_logs_the_outcome(
+    engine: AsyncEngine, make_task: Any, status: str, lease: str | None, reason: str | None, outcome: str
+) -> None:
+    """Silent M2: what ``request_pause`` did is logged, not dropped."""
+    task_id = await make_task(status, lease, status_reason=reason)
+    with capture_logs() as logs:
+        await pause_task(
+            control_env(engine, FakeSandboxClient()), owner_of(make_task), task_id, iteration_max=3
+        )
+    own = [log for log in logs if log["event"] == "task_pause_requested"]
+    assert own == [
+        {"event": "task_pause_requested", "log_level": "info", "task_id": str(task_id), "outcome": outcome}
+    ]
+
+
 async def test_resume_task_is_gated_before_anything(
     engine: AsyncEngine, make_task: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1328,3 +1530,37 @@ async def test_every_pause_and_resume_audit_carries_the_ip_and_the_correlation_i
     assert sorted(r.action for r in rows) == ["task.pause_requested", "task.resume_requested"]
     for r in rows:
         assert (r.ip, r.correlation_id, r.result) == (PAUSE_IP, f"task:{r.resource_id}", "success")
+        assert (r.actor_type, r.actor_id) == ("user", str(make_task.owner_id))
+
+
+async def all_audits(engine: AsyncEngine, task_id: uuid.UUID) -> list[AuditEvent]:
+    async with make_sessionmaker(engine)() as session:
+        return list(
+            (await session.scalars(select(AuditEvent).where(AuditEvent.resource_id == str(task_id)))).all()
+        )
+
+
+async def test_pause_and_resume_audits_name_the_requesting_user(
+    engine: AsyncEngine, make_task: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AG-13 I-1 (T10): every audit of a direct pause and of the resume names the user who asked.
+
+    The caller is a project developer, neither the task's creator nor the project owner, so an audit in
+    their name, or in the engine's, cannot pass for it.
+    """
+    set_gate(monkeypatch, True)
+    task_id = await make_task("running", "-5 seconds", checkpoint=STEPS)  # no live lease: a direct pause
+    developer = ip_actor(uuid.uuid4(), RoleGrant("developer", f"project:{make_task.project_id}"))
+    env = control_env(engine, FakeSandboxClient(), RecordingDispatcher())
+    await pause_task(env, developer, task_id, iteration_max=3)
+    await resume_task(env, developer, task_id, iteration_max=3)
+    rows = await all_audits(engine, task_id)
+    user = str(developer.user_id)
+    assert sorted((r.action, r.actor_type, r.actor_id) for r in rows) == [
+        ("task.pause_requested", "user", user),
+        ("task.resume_requested", "user", user),
+        ("task.status_changed", "user", user),
+        ("task.status_changed", "user", user),
+    ]
+    changes = {(r.metadata_["from"], r.metadata_["to"]) for r in rows if r.action == "task.status_changed"}
+    assert changes == {("running", "interrupted"), ("interrupted", "queued")}

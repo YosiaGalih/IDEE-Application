@@ -403,6 +403,9 @@ async def test_two_concurrent_resumes_enqueue_once(
         owner.post(RESUME.format(task_id), headers=headers(owner)),
     )
     assert {first.status_code, second.status_code} == {202, 409}, (first.text, second.text)
+    # The row lock serialises them: the later one sees ``queued``, not a lost version race (backend M2).
+    later = first if first.status_code == 409 else second
+    assert error_of(later)["code"] == "INVALID_TRANSITION", later.text
     assert dispatcher.sent == [uuid.UUID(task_id)]
     assert len(await audits(engine, task_id, "task.resume_requested")) == 1
 

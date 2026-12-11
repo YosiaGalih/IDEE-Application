@@ -238,10 +238,13 @@ async def pause_task(
             raise not_found()
         await authorize(session, actor, task.project_id, "task:control")
         try:
-            await request_pause(session, task_id, actor=workflow_actor, audit=env.audit, ip=actor.ip)
+            outcome = await request_pause(
+                session, task_id, actor=workflow_actor, audit=env.audit, ip=actor.ip
+            )
         except LookupError:
             raise not_found() from None  # deleted between the load and the lock
         await session.commit()
+    logger.info("task_pause_requested", task_id=str(task_id), outcome=outcome)
     return await _fresh_view(env, actor, task_id, iteration_max=iteration_max)
 
 
